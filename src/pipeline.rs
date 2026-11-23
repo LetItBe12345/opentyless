@@ -9,10 +9,8 @@ use chrono::Local;
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
+use crate::audio_chunks::for_each_chunk;
 use crate::config::{Config, merge_json_object};
-use crate::recorder::{detect_audio_format, ensure_audio_has_signal};
-
-const MAX_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
 
 pub struct QwenClient {
     client: Client,
@@ -30,15 +28,25 @@ impl QwenClient {
     }
 
     pub fn speech_to_text(&self, audio_path: &Path) -> Result<String> {
-        let mut body = build_asr_body(&self.config, audio_path)?;
-        merge_json_object(&mut body, &self.config.asr_extra_form)?;
-        let payload = self.post_json(
-            "ASR",
-            &self.config.asr_url(),
-            &self.config.asr_api_key,
-            &body,
-        )?;
-        extract_asr_text(&payload).ok_or_else(|| anyhow!("ASR 返回中未找到文本: {payload}"))
+        let mut texts = Vec::new();
+        for_each_chunk(audio_path, |format, bytes| {
+            let mut body = build_asr_body(&self.config, format, bytes);
+            merge_json_object(&mut body, &self.config.asr_extra_form)?;
+            let payload = self
+                .post_json(
+                    "ASR",
+                    &self.config.asr_url(),
+                    &self.config.asr_api_key,
+                    &body,
+                )
+                .map_err(|err| anyhow!("第 {} 次 ASR 请求失败: {err}", texts.len() + 1))?;
+            texts.push(
+                extract_asr_text(&payload)
+                    .ok_or_else(|| anyhow!("ASR 返回中未找到文本: {payload}"))?,
+            );
+            Ok(())
+        })?;
+        Ok(texts.join("\n"))
     }
 
     pub fn polish_text(&self, raw_text: &str) -> Result<String> {
@@ -109,7 +117,6 @@ impl Pipeline {
 
     pub fn run(&self, audio_path: &Path) -> Result<(String, String, PathBuf)> {
         fs::create_dir_all(&self.output_dir)?;
-        ensure_audio_has_signal(audio_path)?;
         let raw_text = self.client.speech_to_text(audio_path)?;
         let polished_text = self.client.polish_text(&raw_text)?;
         let output_path = unique_output_md_path(&self.output_dir);
@@ -185,18 +192,8 @@ pub fn extract_asr_text(value: &Value) -> Option<String> {
     extract_text(value)
 }
 
-pub fn build_asr_body(config: &Config, audio_path: &Path) -> Result<Value> {
-    let file_len = fs::metadata(audio_path)?.len();
-    if file_len > MAX_AUDIO_BYTES {
-        bail!(
-            "录音文件过大（{:.1} MB > {:.1} MB 上限），请缩短单次录音时长或使用压缩音频格式",
-            file_len as f64 / (1024.0 * 1024.0),
-            MAX_AUDIO_BYTES as f64 / (1024.0 * 1024.0)
-        );
-    }
-    let audio_bytes = fs::read(audio_path)?;
+pub fn build_asr_body(config: &Config, format: &str, audio_bytes: &[u8]) -> Value {
     let audio_base64 = base64::engine::general_purpose::STANDARD.encode(audio_bytes);
-    let format = detect_audio_format(audio_path);
     if config.uses_native_asr() {
         let mut messages = Vec::new();
         if !config.asr_context.is_empty() {
@@ -208,11 +205,9 @@ pub fn build_asr_body(config: &Config, audio_path: &Path) -> Result<Value> {
                 "data": format!("data:audio/{};base64,{}", format, audio_base64)
             }}]}),
         );
-        return Ok(
-            json!({"model": config.asr_model, "input": {"messages": messages},
+        return json!({"model": config.asr_model, "input": {"messages": messages},
             "parameters": {"format": format, "enable_itn": true, "language_hints": ["zh", "en"],
-                "vocabulary": config.asr_vocabulary}}),
-        );
+                "vocabulary": config.asr_vocabulary}});
     }
 
     let mut messages = Vec::new();
@@ -233,14 +228,14 @@ pub fn build_asr_body(config: &Config, audio_path: &Path) -> Result<Value> {
             }
         }]
     }));
-    Ok(json!({
+    json!({
         "model": config.asr_model,
         "messages": messages,
         "stream": false,
         "asr_options": {
             "enable_itn": true
         }
-    }))
+    })
 }
 
 fn build_compatible_asr_context(config: &Config) -> String {

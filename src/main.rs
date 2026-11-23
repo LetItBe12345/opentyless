@@ -1,3 +1,4 @@
+mod audio_chunks;
 mod cli;
 mod config;
 mod daemon;
@@ -26,7 +27,7 @@ use crate::desktop::{
     maybe_copy_to_clipboard,
 };
 use crate::pipeline::{Pipeline, QwenClient};
-use crate::recorder::{Recorder, detect_recorder_preview, ensure_audio_has_signal};
+use crate::recorder::{Recorder, detect_recorder_preview};
 use crate::state::State;
 
 fn main() -> Result<()> {
@@ -47,7 +48,6 @@ fn main() -> Result<()> {
         Commands::Once(args) => cmd_once(config, args.seconds),
         Commands::TranscribeFile { audio, raw_only } => {
             config.validate_inference()?;
-            ensure_audio_has_signal(&audio)?;
             let client = QwenClient::new(config)?;
             let raw = client.speech_to_text(&audio)?;
             let polished = if raw_only {
@@ -234,11 +234,9 @@ mod tests {
 
     #[test]
     fn build_asr_body_contains_data_url_and_optional_context() {
-        let temp = tempdir().unwrap();
-        let wav = temp.path().join("sample.wav");
-        fs::write(&wav, b"RIFF....WAVE").unwrap();
+        let audio = b"audio bytes";
         let mut config = sample_config();
-        let body = build_asr_body(&config, &wav).unwrap();
+        let body = build_asr_body(&config, "wav", audio);
         let data = body["messages"][0]["content"][0]["input_audio"]["data"]
             .as_str()
             .unwrap();
@@ -246,7 +244,7 @@ mod tests {
 
         config.asr_context = "术语上下文".into();
         config.asr_vocabulary = json!({"DeepSeek": 5});
-        let ctx_body = build_asr_body(&config, &wav).unwrap();
+        let ctx_body = build_asr_body(&config, "wav", audio);
         assert_eq!(ctx_body["messages"][0]["role"], "system");
         assert!(
             ctx_body["messages"][0]["content"]
@@ -264,14 +262,12 @@ mod tests {
 
     #[test]
     fn native_asr_request_preserves_audio_and_uses_vocabulary() {
-        let temp = tempdir().unwrap();
-        let wav = temp.path().join("sample.wav");
-        fs::write(&wav, b"audio bytes").unwrap();
+        let audio = b"audio bytes";
         let mut config = sample_config();
         config.asr_model = "qwen-audio-3.1-asr-flash".into();
         config.asr_vocabulary = json!({"Codex": 4, "持久化": 3});
         config.asr_context = "计算机".repeat(200);
-        let body = build_asr_body(&config, &wav).unwrap();
+        let body = build_asr_body(&config, "wav", audio);
         assert_eq!(body["parameters"]["vocabulary"], config.asr_vocabulary);
         assert_eq!(body["parameters"]["enable_itn"], true);
         assert_eq!(body["parameters"]["language_hints"], json!(["zh", "en"]));

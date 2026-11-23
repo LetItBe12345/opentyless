@@ -467,15 +467,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     if let previous = observedEvent, previous != eventID {
       switch event {
       case "recording_started":
-        showPill(.listening, persistent: true)
+        showPill(.listening)
       case "transcribing":
-        showPill(.transcribing, persistent: true)
+        showPill(.transcribing)
       case "pipeline_completed":
         if lastError != nil {
           showPill(.warning("复制失败"), duration: 2.2)
         } else {
           let copied = state["clipboard_copied"] as? Bool == true
-          showPill(.success(copied ? "已复制" : "已完成"), duration: 1.3)
+          showPill(.success(copied ? "已复制" : "已完成"), duration: copied ? 2 : 1.3)
         }
       case "recording_saved":
         showPill(.success("音频已保存"), duration: 1.3)
@@ -721,8 +721,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     layer.add(pulse, forKey: "pulse")
   }
 
-  func showPill(_ kind: PillKind, persistent: Bool = false, duration: TimeInterval = 1.4) {
+  func showPill(_ kind: PillKind, duration: TimeInterval? = nil) {
     hudHide?.cancel()
+    hudHide = nil
     let panel = ensurePill()
     hudDot?.isHidden = true
     setRecordingPulse(false)
@@ -787,23 +788,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     panel.alphaValue = 1.0
     panel.orderFrontRegardless()
 
-    if !persistent {
-      let work = DispatchWorkItem { [weak self] in self?.dismissPill() }
-      hudHide = work
-      DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
-    }
+    guard let duration else { return }
+    let work = DispatchWorkItem { [weak self] in self?.dismissPill() }
+    hudHide = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
   }
 
   private func dismissPill() {
     guard let panel = hud, panel.isVisible else { return }
+    let hideTask = hudHide
     setRecordingPulse(false)
     NSAnimationContext.runAnimationGroup(
       { context in
         context.duration = 0.22
         panel.animator().alphaValue = 0.0
       },
-      completionHandler: { [weak panel] in
-        if panel?.alphaValue == 0.0 {
+      completionHandler: { [weak self, weak panel] in
+        if self?.hudHide === hideTask, panel?.alphaValue == 0.0 {
           panel?.orderOut(nil)
         }
       })
@@ -1160,7 +1161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   @objc func copyLast() {
-    perform(["copy-last"]) { self.showPill(.success("已复制"), duration: 1.2) }
+    perform(["copy-last"]) { self.showPill(.success("已复制"), duration: 2) }
   }
 
   @objc func cancel() {
@@ -1216,7 +1217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   @objc func copyPreview() {
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(resultText?.string ?? "", forType: .string)
-    showPill(.success("已复制"), duration: 1.2)
+    showPill(.success("已复制"), duration: 2)
   }
 
   @objc func restart() {

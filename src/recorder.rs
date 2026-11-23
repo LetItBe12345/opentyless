@@ -249,22 +249,7 @@ pub fn detect_audio_format(audio_path: &Path) -> &'static str {
     }
 }
 
-const MAX_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
-
 pub fn ensure_audio_has_signal(audio_path: &Path) -> Result<()> {
-    let len = fs::metadata(audio_path)
-        .with_context(|| format!("无法读取音频文件: {}", audio_path.display()))?
-        .len();
-    if len == 0 {
-        bail!("音频文件为空: {}", audio_path.display());
-    }
-    if len > MAX_AUDIO_BYTES {
-        bail!(
-            "音频文件过大（{:.1} MB，上限 {:.1} MB），请分段录制或压缩音频后再转写",
-            len as f64 / (1024.0 * 1024.0),
-            MAX_AUDIO_BYTES as f64 / (1024.0 * 1024.0)
-        );
-    }
     match wav_peak_amplitude(audio_path)? {
         Some(peak) if peak <= 32 => bail!(
             "录音近乎静音，已跳过转写，避免模型在空白音频上幻听。请检查麦克风输入或 RECORDER_CMD: {}",

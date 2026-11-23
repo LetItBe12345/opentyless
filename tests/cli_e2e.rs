@@ -25,6 +25,7 @@ enum MockBehavior {
     Success,
     ServerError,
     SlowSuccess,
+    LongRecording,
 }
 
 fn debug_exe() -> PathBuf {
@@ -35,11 +36,11 @@ fn debug_exe() -> PathBuf {
         })
 }
 
-fn handle_connection(mut stream: TcpStream, behavior: MockBehavior) {
+fn handle_connection(mut stream: TcpStream, behavior: MockBehavior, request_index: usize) {
     match behavior {
         MockBehavior::SlowSuccess => thread::sleep(Duration::from_millis(800)),
         MockBehavior::ServerError => {}
-        MockBehavior::Success => {}
+        MockBehavior::Success | MockBehavior::LongRecording => {}
     }
 
     let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -89,7 +90,16 @@ fn handle_connection(mut stream: TcpStream, behavior: MockBehavior) {
             request_body["parameters"]["language_hints"],
             serde_json::json!(["zh", "en"])
         );
-        r#"{"output":{"output":{"sentence":{"text":"测试语音原文"}}}}"#
+        match (behavior, request_index) {
+            (MockBehavior::LongRecording, 0) => {
+                r#"{"output":{"output":{"sentence":{"text":"第一段原文"}}}}"#
+            }
+            (MockBehavior::LongRecording, 1) => {
+                r#"{"output":{"output":{"sentence":{"text":"第二段原文"}}}}"#
+            }
+            (MockBehavior::LongRecording, _) => panic!("unexpected extra ASR request"),
+            _ => r#"{"output":{"output":{"sentence":{"text":"测试语音原文"}}}}"#,
+        }
     } else if body_str.contains("qwen3-asr-flash") {
         r#"{"choices":[{"message":{"content":[{"type":"text","text":"测试语音原文"}]}}]}"#
     } else {
@@ -98,8 +108,18 @@ fn handle_connection(mut stream: TcpStream, behavior: MockBehavior) {
         assert_eq!(request_body["seed"], 7);
         let user_content = request_body["messages"][1]["content"].as_str().unwrap();
         assert!(user_content.contains("<raw_transcript>"));
-        assert!(user_content.contains("测试语音原文"));
-        r#"{"choices":[{"message":{"content":"{\"text\":\"测试语音整理后\"}"}}]}"#
+        if matches!(behavior, MockBehavior::LongRecording) {
+            assert_eq!(request_index, 2);
+            assert_eq!(request_body["model"], "deepseek-flash");
+            assert!(
+                user_content
+                    .contains("<raw_transcript>\n第一段原文\n第二段原文\n</raw_transcript>")
+            );
+            r#"{"choices":[{"message":{"content":"{\"text\":\"第一段原文。第二段原文。\"}"}}]}"#
+        } else {
+            assert!(user_content.contains("测试语音原文"));
+            r#"{"choices":[{"message":{"content":"{\"text\":\"测试语音整理后\"}"}}]}"#
+        }
     };
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -116,9 +136,9 @@ fn spawn_mock_server(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let server = thread::spawn(move || {
-        for _ in 0..connections {
+        for request_index in 0..connections {
             let (stream, _) = listener.accept().unwrap();
-            handle_connection(stream, behavior);
+            handle_connection(stream, behavior, request_index);
         }
     });
     (addr, server)
@@ -172,6 +192,20 @@ fn wait_for_event(path: &Path, event: &str) -> String {
     }
 }
 
+fn write_fixture(path: &std::path::Path, frames: usize) {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 8000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).unwrap();
+    for _ in 0..frames {
+        writer.write_sample(1024i16).unwrap();
+    }
+    writer.finalize().unwrap();
+}
+
 impl Harness {
     fn new() -> Self {
         let temp = tempdir().unwrap();
@@ -181,7 +215,7 @@ impl Harness {
         fs::create_dir_all(&run_dir).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
         let fixture = run_dir.join("fixture.wav");
-        fs::write(&fixture, b"RIFF....WAVE").unwrap();
+        write_fixture(&fixture, 16);
         let recorder = run_dir.join("fake-recorder.sh");
         let socket_path = run_dir.join("opentyless.sock");
         Self {
@@ -889,11 +923,13 @@ fn daemon_sigterm_stops_the_microphone_child_and_removes_socket() {
 }
 
 #[test]
-fn native_asr_file_transcription_uses_both_stages_without_daemon_state() {
+fn ten_minute_recording_sends_two_asr_requests_then_polishes_the_combined_text() {
     let harness = Harness::new();
-    let (addr, server) = spawn_mock_server(MockBehavior::Success, 2);
+    write_fixture(&harness.fixture, 600 * 8000);
+    let (addr, server) = spawn_mock_server(MockBehavior::LongRecording, 3);
     let output = harness
         .base_command(&["transcribe-file", harness.fixture.to_str().unwrap()])
+        .env("FLASH_MODEL", "deepseek-flash")
         .env("ASR_MODEL", "qwen-audio-3.1-asr-flash")
         .env("ASR_API_URL", format!("http://{addr}/native-asr"))
         .env("FLASH_API_URL", format!("http://{addr}/chat/completions"))
@@ -907,8 +943,8 @@ fn native_asr_file_transcription_uses_both_stages_without_daemon_state() {
         String::from_utf8_lossy(&output.stderr)
     );
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["raw"], "测试语音原文");
-    assert_eq!(response["polished"], "测试语音整理后");
+    assert_eq!(response["raw"], "第一段原文\n第二段原文");
+    assert_eq!(response["polished"], "第一段原文。第二段原文。");
     assert!(!harness.state_dir.join("status.json").exists());
     server.join().unwrap();
 }
