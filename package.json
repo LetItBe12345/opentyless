@@ -1,6 +1,6 @@
 {
   "name": "opentyless",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "通过 npm 安装的 OpenTyless Rust CLI 分发包",
   "license": "MIT",
   "homepage": "https://github.com/LetItBe12345/opentyless",
