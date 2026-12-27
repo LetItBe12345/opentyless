@@ -111,7 +111,15 @@ fn handle_connection(mut stream: TcpStream) {
     reader.read_exact(&mut body).unwrap();
     let body_str = String::from_utf8_lossy(&body);
     let request_body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let response_body = if body_str.contains("qwen3-asr-flash") {
+    let response_body = if body_str.contains("qwen-audio-3.1-asr-flash") {
+        assert_eq!(request_body["parameters"]["vocabulary"]["Codex"], 4);
+        assert_eq!(
+            request_body["parameters"]["language_hints"],
+            serde_json::json!(["zh", "en"])
+        );
+        assert!(request_body["input"]["messages"].is_array());
+        r#"{"output":{"output":{"sentence":{"text":"测试语音原文"}}}}"#
+    } else if body_str.contains("qwen3-asr-flash") {
         r#"{"choices":[{"message":{"content":[{"type":"text","text":"测试语音原文"}]}}]}"#
     } else {
         assert_eq!(request_body["response_format"]["type"], "json_object");
@@ -451,4 +459,52 @@ fn uninstall_tray_service_removes_unit_file() {
         !unit_path.exists(),
         "unit file should be removed after uninstall"
     );
+}
+
+#[test]
+fn native_file_transcription_uses_shared_vocabulary_without_daemon_state() {
+    for raw_only in [false, true] {
+        let temp = tempdir().unwrap();
+        let audio = temp.path().join("fixture.wav");
+        fs::write(&audio, b"RIFF....WAVE").unwrap();
+        let vocabulary = temp.path().join("vocabulary.json");
+        fs::write(&vocabulary, r#"{"Codex":4}"#).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..if raw_only { 1 } else { 2 } {
+                handle_connection(listener.accept().unwrap().0);
+            }
+        });
+        let mut command = Command::new(env!("CARGO_BIN_EXE_opentyless-rs"));
+        command
+            .current_dir(temp.path())
+            .args(["transcribe-file", audio.to_str().unwrap()])
+            .env("ASR_MODEL", "qwen-audio-3.1-asr-flash")
+            .env("ASR_API_URL", format!("http://{addr}/native-asr"))
+            .env("FLASH_API_URL", format!("http://{addr}/chat/completions"))
+            .env("ASR_API_KEY", "test")
+            .env("FLASH_API_KEY", "test")
+            .env("ASR_VOCABULARY_FILE", vocabulary)
+            .env("STATE_DIR", temp.path().join("state"))
+            .env("AUTO_COPY_TO_CLIPBOARD", "false");
+        if raw_only {
+            command.arg("--raw-only");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["raw"], "测试语音原文");
+        if raw_only {
+            assert!(response["polished"].is_null());
+        } else {
+            assert_eq!(response["polished"], "测试语音整理后");
+        }
+        assert!(!temp.path().join("state/status.json").exists());
+        server.join().unwrap();
+    }
 }

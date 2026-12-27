@@ -5,14 +5,35 @@
 #include <X11/extensions/XTest.h>
 #include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <unistd.h>
 
+#define LONG_PRESS_MS 500
+
 static volatile sig_atomic_t grab_failed = 0;
+
+static long long monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void send_enter(Display *display) {
+    KeyCode enter = XKeysymToKeycode(display, XK_Return);
+    if (enter == 0) {
+        fprintf(stderr, "无法找到 Enter 的 X11 键码\n");
+        return;
+    }
+    XTestFakeKeyEvent(display, enter, True, CurrentTime);
+    XTestFakeKeyEvent(display, enter, False, CurrentTime);
+    XFlush(display);
+}
 
 static int handle_x_error(Display *display, XErrorEvent *event) {
     (void)display;
@@ -41,7 +62,8 @@ static int terminal_class(const char *name) {
         "kgx", "org.gnome.Console", "konsole", "xfce4-terminal", "mate-terminal",
         "xterm", "uxterm", "urxvt", "rxvt", "kitty", "Alacritty", "wezterm",
         "org.wezfurlong.wezterm", "terminator", "terminology", "sakura",
-        "st", "guake", "yakuake", "tilda", "foot", "ghostty", "com.mitchellh.ghostty"
+        "st", "guake", "yakuake", "tilda", "foot", "ghostty", "com.mitchellh.ghostty",
+        "herdr-app", "warp-terminal", "dev.warp.Warp"
     };
     if (name == NULL) return 0;
     for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
@@ -141,20 +163,55 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    puts("已绑定侧键 8：终端 Ctrl+Shift+V，其他窗口 Ctrl+V；侧键 9：切换录音");
+    puts("已绑定侧键 8：短按松开粘贴，长按满 0.5 秒发送一次 Enter；侧键 9：切换录音");
     fflush(stdout);
 
+    int paste_held = 0;
+    int enter_sent = 0;
+    long long enter_deadline = 0;
+    struct pollfd connection = { .fd = ConnectionNumber(display), .events = POLLIN };
+
     for (;;) {
-        XEvent event;
-        XNextEvent(display, &event);
-        if (event.type != ButtonPress) {
-            continue;
+        if (XPending(display) == 0) {
+            int timeout = -1;
+            if (paste_held && !enter_sent) {
+                long long remaining = enter_deadline - monotonic_ms();
+                if (remaining <= 0) {
+                    send_enter(display);
+                    enter_sent = 1;
+                    continue;
+                }
+                timeout = (int)remaining;
+            }
+            int ready = poll(&connection, 1, timeout);
+            if (ready < 0) {
+                if (errno == EINTR) continue;
+                perror("等待 X11 事件失败");
+                break;
+            }
+            if (ready == 0) continue;
+            if (connection.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
         }
 
+        XEvent event;
+        XNextEvent(display, &event);
+        if (event.type != ButtonPress && event.type != ButtonRelease) continue;
         if (event.xbutton.button == 8) {
-            paste_clipboard(display);
-        } else if (event.xbutton.button == 9) {
+            if (event.type == ButtonPress && !paste_held) {
+                paste_held = 1;
+                enter_sent = 0;
+                enter_deadline = monotonic_ms() + LONG_PRESS_MS;
+            } else if (event.type == ButtonRelease && paste_held) {
+                if (!enter_sent) {
+                    if (monotonic_ms() >= enter_deadline) send_enter(display);
+                    else paste_clipboard(display);
+                }
+                paste_held = 0;
+            }
+        } else if (event.type == ButtonPress && event.xbutton.button == 9) {
             toggle_recording();
         }
     }
+    XCloseDisplay(display);
+    return 1;
 }

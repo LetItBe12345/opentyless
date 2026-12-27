@@ -385,3 +385,5 @@ setsid -f ~/.local/bin/opentyless-rs tray >/tmp/opentyless-tray.log 2>&1
 - evaluate more reliable hotkey trigger paths such as desktop extensions, platform-specific bridge layers, or stronger shortcut diagnostics
 - support multilingual UI and documentation
 - support multiple ASR / LLM API providers with switchable configuration
+
+词表与 Qwen Audio 模型配置见 [ASR 配置说明](docs/ASR.zh-CN.md)。
