@@ -316,6 +316,30 @@ opentyless-rs status
 - `opentyless-rs <command> --help`
   查看某个子命令的帮助和参数。
 
+## X11 鼠标侧键
+
+侧键 8 短按松开时粘贴：Tilix、GNOME Terminal、Konsole、Kitty、Warp、Herdr 等
+独立终端或终端类窗口发送 `Ctrl+Shift+V`，其他窗口发送 `Ctrl+V`。按住满 1 秒发送一次 `Enter`，继续
+按住不会重复发送，松开也不会再粘贴。侧键 9 用于开始／停止录音。
+按窗口的 `WM_CLASS` 识别终端，不识别编辑器内嵌终端。
+
+编译和启用登录桌面后自启动（需要 GCC、X11 和 Xtst 开发库）：
+
+```bash
+mkdir -p ~/.local/bin ~/.config/systemd/user
+gcc -O2 -Wall -Wextra -Werror src/side-buttons.c -o ~/.local/bin/opentyless-side-buttons.new -lX11 -lXtst
+mv ~/.local/bin/opentyless-side-buttons.new ~/.local/bin/opentyless-side-buttons
+install -m 644 scripts/opentyless-side-buttons.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user reenable opentyless-side-buttons.service
+systemctl --user restart opentyless-side-buttons.service
+```
+
+需要先安装并启用 `opentyless.service`，且桌面会话已向用户级 systemd 提供
+`DISPLAY` 和 `XAUTHORITY`。仅支持 X11。
+
+录音通知会更新同一条通知，通知发送不阻塞录音命令；积压时只显示最新状态。
+
 ## 自启动与托盘
 
 安装并启用用户服务：
@@ -398,3 +422,5 @@ setsid -f ~/.local/bin/opentyless-rs tray >/tmp/opentyless-tray.log 2>&1
 - 评估更可靠的热键触发方案，例如桌面扩展、平台专用桥接层或更清晰的快捷键诊断工具
 - 支持多语言界面与文档
 - 支持多种 ASR / LLM API 提供商与可切换配置
+
+词表与 Qwen Audio 模型配置见 [ASR 配置说明](docs/ASR.zh-CN.md)。

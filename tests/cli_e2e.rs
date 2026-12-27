@@ -83,7 +83,15 @@ fn handle_connection(mut stream: TcpStream, behavior: MockBehavior) {
     }
 
     let request_body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let response_body = if body_str.contains("qwen3-asr-flash") {
+    let response_body = if body_str.contains("qwen-audio-3.1-asr-flash") {
+        assert_eq!(request_body["parameters"]["vocabulary"]["Codex"], 4);
+        assert_eq!(
+            request_body["parameters"]["language_hints"],
+            serde_json::json!(["zh", "en"])
+        );
+        assert!(request_body["input"]["messages"].is_array());
+        r#"{"output":{"output":{"sentence":{"text":"测试语音原文"}}}}"#
+    } else if body_str.contains("qwen3-asr-flash") {
         r#"{"choices":[{"message":{"content":[{"type":"text","text":"测试语音原文"}]}}]}"#
     } else {
         assert_eq!(request_body["response_format"]["type"], "json_object");
@@ -219,12 +227,17 @@ impl Harness {
     fn base_command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.exe);
         command
+            .current_dir(&self.run_dir)
             .args(args)
+            .env("XDG_CONFIG_HOME", self.run_dir.join("config"))
             .env("RUN_DIR", &self.run_dir)
             .env("STATE_DIR", &self.state_dir)
             .env("OUTPUT_DIR", &self.output_dir)
             .env("SOCKET_PATH", &self.socket_path)
             .env("RECORDER_CMD", self.recorder.to_str().unwrap())
+            .env("ASR_MODEL", "qwen3-asr-flash")
+            .env_remove("ASR_VOCABULARY_FILE")
+            .env_remove("ASR_CONTEXT")
             .env("AUTO_COPY_TO_CLIPBOARD", "false")
             .env("ENABLE_NOTIFICATIONS", "false");
         command
@@ -665,6 +678,16 @@ fn install_tray_autostart_writes_desktop_file() {
     assert!(content.contains("tray"));
 }
 
+fn mock_systemctl(temp: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = temp.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let systemctl = bin.join("systemctl");
+    fs::write(&systemctl, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:/usr/bin:/bin", bin.display())
+}
+
 #[test]
 fn install_tray_service_writes_unit_file() {
     let temp = tempdir().unwrap();
@@ -673,6 +696,7 @@ fn install_tray_service_writes_unit_file() {
 
     let output = Command::new(debug_exe())
         .arg("install-tray-service")
+        .env("PATH", mock_systemctl(temp.path()))
         .env("HOME", &fake_home)
         .env_remove("XDG_CONFIG_HOME")
         .env("ASR_API_KEY", "test")
@@ -718,6 +742,7 @@ fn uninstall_tray_service_removes_unit_file() {
 
     let output = Command::new(debug_exe())
         .arg("uninstall-tray-service")
+        .env("PATH", mock_systemctl(temp.path()))
         .env("HOME", &fake_home)
         .env("ASR_API_KEY", "test")
         .env("FLASH_API_KEY", "test")
@@ -748,4 +773,128 @@ fn hyprland_shortcut_install_is_idempotent_and_uninstallable() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn slow_notifications_do_not_block_recording_and_replace_the_previous_banner() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct DaemonGuard(std::process::Child);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            self.0.kill().ok();
+            self.0.wait().ok();
+        }
+    }
+
+    let temp = tempdir().unwrap();
+    let recorder = temp.path().join("recorder");
+    let notifier = temp.path().join("notify-send");
+    let calls = temp.path().join("notifications");
+    fs::write(&recorder, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    fs::write(
+        &notifier,
+        "#!/bin/sh\nprintf '%s\\n' BEGIN \"$@\" END >> \"$NOTIFICATION_LOG\"\nsleep 2\nprintf '42\\n'\n",
+    )
+    .unwrap();
+    for path in [&recorder, &notifier] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let socket = temp.path().join("run/opentyless.sock");
+    let _daemon = DaemonGuard(
+        Command::new(debug_exe())
+            .current_dir(temp.path())
+            .arg("daemon")
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env("RUN_DIR", temp.path().join("run"))
+            .env("STATE_DIR", temp.path().join("state"))
+            .env("SOCKET_PATH", &socket)
+            .env("RECORDER_CMD", &recorder)
+            .env("ENABLE_NOTIFICATIONS", "true")
+            .env("NOTIFICATION_LOG", &calls)
+            .env("PATH", format!("{}:/usr/bin:/bin", temp.path().display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(&socket);
+
+    let send = |action: &str| {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        writeln!(stream, "{{\"action\":\"{action}\"}}").unwrap();
+        let mut response = String::new();
+        BufReader::new(stream).read_line(&mut response).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+    };
+    send("start-record");
+    wait_for(&calls); // The notification worker is now sleeping for two seconds.
+    send("cancel-record"); // Must return before the slow notifier finishes.
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let log = fs::read_to_string(&calls).unwrap();
+        if log.contains("已取消录音") {
+            assert!(log.contains("开始录音"));
+            assert!(log.contains("--replace-id\n42\n"), "{log}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing replacement notification: {log}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn native_file_transcription_uses_shared_vocabulary_without_daemon_state() {
+    for raw_only in [false, true] {
+        let temp = tempdir().unwrap();
+        let audio = temp.path().join("fixture.wav");
+        fs::write(&audio, b"RIFF....WAVE").unwrap();
+        let vocabulary = temp.path().join("vocabulary.json");
+        fs::write(&vocabulary, r#"{"Codex":4}"#).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..if raw_only { 1 } else { 2 } {
+                handle_connection(listener.accept().unwrap().0, MockBehavior::Success);
+            }
+        });
+        let mut command = Command::new(debug_exe());
+        command
+            .current_dir(temp.path())
+            .args(["transcribe-file", audio.to_str().unwrap()])
+            .env("ASR_MODEL", "qwen-audio-3.1-asr-flash")
+            .env("ASR_API_URL", format!("http://{addr}/native-asr"))
+            .env("FLASH_API_URL", format!("http://{addr}/chat/completions"))
+            .env("ASR_API_KEY", "test")
+            .env("FLASH_API_KEY", "test")
+            .env("ASR_VOCABULARY_FILE", vocabulary)
+            .env("STATE_DIR", temp.path().join("state"))
+            .env("AUTO_COPY_TO_CLIPBOARD", "false");
+        if raw_only {
+            command.arg("--raw-only");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["raw"], "测试语音原文");
+        if raw_only {
+            assert!(response["polished"].is_null());
+        } else {
+            assert_eq!(response["polished"], "测试语音整理后");
+        }
+        assert!(!temp.path().join("state/status.json").exists());
+        server.join().unwrap();
+    }
 }
