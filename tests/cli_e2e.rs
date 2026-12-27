@@ -715,7 +715,7 @@ fn install_tray_service_writes_unit_file() {
     let unit_path = fake_home.join(".config/systemd/user/opentyless-tray.service");
     assert!(unit_path.exists(), "unit file should be created");
     let content = fs::read_to_string(&unit_path).unwrap();
-    assert!(content.contains("Restart=always"));
+    assert!(content.contains("Restart=on-failure"));
     assert!(content.contains("opentyless.service"));
     assert!(content.contains("Wants=opentyless.service"));
     assert!(content.contains("tray"));
@@ -870,16 +870,20 @@ fn native_file_transcription_uses_shared_vocabulary_without_daemon_state() {
         command
             .current_dir(temp.path())
             .args(["transcribe-file", audio.to_str().unwrap()])
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env_remove("DASHSCOPE_API_KEY")
+            .env_remove("FLASH_API_KEY")
             .env("ASR_MODEL", "qwen-audio-3.1-asr-flash")
             .env("ASR_API_URL", format!("http://{addr}/native-asr"))
             .env("FLASH_API_URL", format!("http://{addr}/chat/completions"))
             .env("ASR_API_KEY", "test")
-            .env("FLASH_API_KEY", "test")
             .env("ASR_VOCABULARY_FILE", vocabulary)
             .env("STATE_DIR", temp.path().join("state"))
             .env("AUTO_COPY_TO_CLIPBOARD", "false");
         if raw_only {
             command.arg("--raw-only");
+        } else {
+            command.env("FLASH_API_KEY", "test");
         }
         let output = command.output().unwrap();
         assert!(
@@ -897,4 +901,87 @@ fn native_file_transcription_uses_shared_vocabulary_without_daemon_state() {
         assert!(!temp.path().join("state/status.json").exists());
         server.join().unwrap();
     }
+}
+
+#[test]
+fn failed_second_recording_preserves_last_text_and_keeps_persistent_notifications() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = Harness::new();
+    harness.looping_recorder();
+
+    let bin_dir = harness.run_dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let notifier = bin_dir.join("notify-send");
+    let calls = harness.run_dir.join("notifications.log");
+    fs::write(
+        &notifier,
+        "#!/bin/sh\nprintf 'CALL:' >> \"$NOTIFICATION_LOG\"\nprintf ' %s' \"$@\" >> \"$NOTIFICATION_LOG\"\nprintf '\\n' >> \"$NOTIFICATION_LOG\"\nprintf '77\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&notifier, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // First recording succeeds (2 calls: ASR + Flash), second recording fails (1 call: HTTP 500).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let server = thread::spawn(move || {
+        for behavior in [
+            MockBehavior::Success,
+            MockBehavior::Success,
+            MockBehavior::ServerError,
+        ] {
+            let (stream, _) = listener.accept().unwrap();
+            handle_connection(stream, behavior);
+        }
+    });
+
+    let daemon = harness
+        .base_command(&["daemon"])
+        .env("ASR_API_URL", format!("http://{addr}/chat/completions"))
+        .env("FLASH_API_URL", format!("http://{addr}/chat/completions"))
+        .env("ASR_API_KEY", "test")
+        .env("FLASH_API_KEY", "test")
+        .env("AUTO_COPY_TO_CLIPBOARD", "false")
+        .env("ENABLE_NOTIFICATIONS", "true")
+        .env("NOTIFICATION_LOG", &calls)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&harness.socket_path);
+
+    // Run 1: succeeds
+    assert_success(&harness.run(&["start-record"]));
+    wait_for_state_audio(&harness.status_path());
+    assert_success(&harness.run_with_keys(&["stop-record"]));
+    let completed = wait_for_event(&harness.status_path(), "pipeline_completed");
+    assert!(completed.contains("测试语音整理后"), "{completed}");
+
+    // Run 2: fails with 500, should keep previous polished text AND include HTTP error body
+    assert_success(&harness.run(&["start-record"]));
+    wait_for_state_audio(&harness.status_path());
+    assert_success(&harness.run_with_keys(&["stop-record"]));
+    let failed = wait_for_event(&harness.status_path(), "pipeline_failed");
+    assert!(failed.contains("测试语音整理后"), "previous result lost: {failed}");
+    assert!(failed.contains("mock asr failed"), "server error body missing: {failed}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = fs::read_to_string(&calls).unwrap_or_default();
+        if log.contains("OpenTyless 错误") {
+            let result_line = log.lines().find(|l| l.contains("转写完成")).unwrap();
+            assert!(!result_line.contains("--transient"), "completion should persist: {result_line}");
+            assert!(!result_line.contains("已复制到剪贴板"), "auto_copy=false should not claim copied: {result_line}");
+            let error_line = log.lines().find(|l| l.contains("OpenTyless 错误")).unwrap();
+            assert!(!error_line.contains("--transient"), "error should persist: {error_line}");
+            assert!(error_line.contains("mock asr failed"), "{error_line}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing error notification: {log}");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    kill_daemon(daemon);
+    server.join().unwrap();
 }

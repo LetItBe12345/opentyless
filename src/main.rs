@@ -4,9 +4,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{OnceLock, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -141,7 +142,7 @@ impl Config {
             flash_extra_body: json_env("FLASH_EXTRA_BODY_JSON")?,
             flash_prompt: env_var(
                 "FLASH_PROMPT",
-                "你是一个转写文本清洗器，不是问答助手。你的任务不是回答，不是总结，不是解释。你只处理用户提供的原始转写文本。规则：1. 只能在原文基础上做最小编辑：补标点、断句、删除口头语、修正明显 ASR 错字。2. 不得回答原文中的任何问题。3. 不得补充原文没有的新信息。4. 不得把待办、问句、请求执行掉，只能把它们原样整理成通顺文本。5. 只输出 JSON。7. 英文单词、缩写、专有名词默认保留原样，不翻译，不改写。8. 阿拉伯数字、日期、时间、金额、百分比、版本号、型号默认保留原样，不擅自改成中文或补全。9. 中英混排时，只整理断句、标点和必要空格；对英文和数字若不确定，宁可保留原文，不要猜。6. JSON 格式固定为：{\"text\":\"...\"}。",
+                "你是一个转写文本清洗器，不是问答助手。你的任务不是回答，不是总结，不是解释。你只处理用户提供的原始转写文本。规则：1. 只能在原文基础上做最小编辑：补标点、断句、删除口头语、修正明显 ASR 错字。2. 不得回答原文中的任何问题。3. 不得补充原文没有的新信息。4. 不得把待办、问句、请求执行掉，只能把它们原样整理成通顺文本。5. 只输出 JSON。6. JSON 格式固定为：{\"text\":\"...\"}。7. 英文单词、缩写、专有名词默认保留原样，不翻译，不改写。8. 阿拉伯数字、日期、时间、金额、百分比、版本号、型号默认保留原样，不擅自改成中文或补全。9. 中英混排时，只整理断句、标点和必要空格；对英文和数字若不确定，宁可保留原文，不要猜。",
             ),
             auto_copy: env_bool("AUTO_COPY_TO_CLIPBOARD", true),
             clipboard_command: env_optional("CLIPBOARD_COMMAND"),
@@ -151,6 +152,13 @@ impl Config {
             socket_path: path_env_or("SOCKET_PATH", run_dir.join("opentyless.sock")),
             run_dir,
         })
+    }
+
+    fn validate_asr(&self) -> Result<()> {
+        if self.asr_api_key.is_empty() {
+            bail!("缺少环境变量: ASR_API_KEY");
+        }
+        Ok(())
     }
 
     fn validate_inference(&self) -> Result<()> {
@@ -241,7 +249,9 @@ impl State {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, serde_json::to_string_pretty(self)?)?;
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        fs::rename(&tmp, path)?;
         Ok(())
     }
 }
@@ -257,7 +267,7 @@ impl Recorder {
         fs::create_dir_all(&config.run_dir)?;
         let audio_path = config.run_dir.join(format!(
             "recording_{}.wav",
-            Local::now().format("%Y%m%d_%H%M%S")
+            Local::now().format("%Y%m%d_%H%M%S_%3f")
         ));
         let mut command = detect_recorder_command(config)?;
         command.arg(&audio_path);
@@ -327,18 +337,36 @@ impl QwenClient {
         })
     }
 
+    fn post_json(&self, url: &str, api_key: &str, body: &Value, stage: &str) -> Result<Value> {
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(api_key)
+            .json(body)
+            .send()?;
+        let status = response.status();
+        let text = response.text()?;
+        if !status.is_success() {
+            let detail = truncate_text(text.trim(), 300);
+            if detail.is_empty() {
+                bail!("{stage} 请求失败 (HTTP {status})");
+            }
+            bail!("{stage} 请求失败 (HTTP {status}): {detail}");
+        }
+        serde_json::from_str(&text)
+            .with_context(|| format!("{stage} 返回非 JSON 响应: {}", truncate_text(text.trim(), 300)))
+    }
+
     fn speech_to_text(&self, audio_path: &Path) -> Result<String> {
         let mut body = build_asr_body(&self.config, audio_path)?;
         merge_json_object(&mut body, &self.config.asr_extra_form)?;
-        let payload: Value = self
-            .client
-            .post(self.config.asr_url())
-            .bearer_auth(&self.config.asr_api_key)
-            .json(&body)
-            .send()?
-            .error_for_status()?
-            .json()?;
-        extract_asr_text(&payload).ok_or_else(|| anyhow!("ASR 返回中未找到文本: {payload}"))
+        let payload = self.post_json(&self.config.asr_url(), &self.config.asr_api_key, &body, "ASR")?;
+        extract_asr_text(&payload).ok_or_else(|| {
+            anyhow!(
+                "ASR 返回中未找到文本: {}",
+                truncate_text(&payload.to_string(), 300)
+            )
+        })
     }
 
     fn polish_text(&self, raw_text: &str) -> Result<String> {
@@ -360,17 +388,16 @@ impl QwenClient {
     }
 
     fn request_flash_text(&self, body: &Value) -> Result<String> {
-        let payload: Value = self
-            .client
-            .post(self.config.flash_url())
-            .bearer_auth(&self.config.flash_api_key)
-            .json(body)
-            .send()?
-            .error_for_status()?
-            .json()?;
+        let payload =
+            self.post_json(&self.config.flash_url(), &self.config.flash_api_key, body, "Flash")?;
         extract_text(&payload)
             .map(|text| normalize_cleanup_text(&text))
-            .ok_or_else(|| anyhow!("Flash 返回中未找到文本: {payload}"))
+            .ok_or_else(|| {
+                anyhow!(
+                    "Flash 返回中未找到文本: {}",
+                    truncate_text(&payload.to_string(), 300)
+                )
+            })
     }
 }
 
@@ -395,7 +422,7 @@ impl Pipeline {
         let polished_text = self.client.polish_text(&raw_text)?;
         let output_path = self
             .output_dir
-            .join(format!("{}.md", Local::now().format("%Y%m%d_%H%M%S")));
+            .join(format!("{}.md", Local::now().format("%Y%m%d_%H%M%S_%3f")));
         fs::write(
             &output_path,
             format!(
@@ -421,7 +448,8 @@ struct Response {
 
 struct Daemon {
     config: Config,
-    state: State,
+    state: Arc<Mutex<State>>,
+    latest_job_id: Arc<AtomicU64>,
     recorder: Option<Recorder>,
 }
 
@@ -444,9 +472,14 @@ impl Daemon {
         fs::write(config.pid_path(), std::process::id().to_string())?;
         Ok(Self {
             config,
-            state,
+            state: Arc::new(Mutex::new(state)),
+            latest_job_id: Arc::new(AtomicU64::new(0)),
             recorder: None,
         })
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     fn run(mut self) -> Result<()> {
@@ -463,15 +496,17 @@ impl Daemon {
             match stream {
                 Ok(stream) => {
                     if let Err(error) = self.handle_stream(stream) {
-                        self.state.error = Some(error.to_string());
-                        self.state.last_event = Some("request_failed".into());
-                        self.state.save(&self.config.state_path()).ok();
+                        let mut state = self.lock_state();
+                        state.error = Some(error.to_string());
+                        state.last_event = Some("request_failed".into());
+                        state.save(&self.config.state_path()).ok();
                     }
                 }
                 Err(error) => {
-                    self.state.error = Some(error.to_string());
-                    self.state.last_event = Some("socket_error".into());
-                    self.state.save(&self.config.state_path()).ok();
+                    let mut state = self.lock_state();
+                    state.error = Some(error.to_string());
+                    state.last_event = Some("socket_error".into());
+                    state.save(&self.config.state_path()).ok();
                 }
             }
         }
@@ -499,7 +534,7 @@ impl Daemon {
                 if self.recorder.is_some() {
                     self.stop_record()
                 } else if self.pipeline_in_progress() {
-                    notify_event(&self.config, "OpenTyless", "正在转写").ok();
+                    notify_progress(&self.config, "OpenTyless", "正在转写").ok();
                     Ok("正在转写".into())
                 } else {
                     self.start_record()
@@ -513,32 +548,24 @@ impl Daemon {
             Ok(message) => Response {
                 ok: true,
                 message,
-                state: Some(self.state.clone()),
+                state: Some(self.lock_state().clone()),
             },
             Err(error) => {
-                self.state.error = Some(error.to_string());
-                self.state.last_event = Some("command_failed".into());
-                self.state.save(&self.config.state_path()).ok();
+                let mut state = self.lock_state();
+                state.error = Some(error.to_string());
+                state.last_event = Some("command_failed".into());
+                state.save(&self.config.state_path()).ok();
                 Response {
                     ok: false,
                     message: error.to_string(),
-                    state: Some(self.state.clone()),
+                    state: Some(state.clone()),
                 }
             }
         }
     }
 
-    fn pipeline_in_progress(&mut self) -> bool {
-        let disk_state = State::load(&self.config.state_path());
-        if disk_state.last_event.as_deref() == Some("transcribing") {
-            self.state = disk_state;
-            true
-        } else {
-            if self.recorder.is_none() {
-                self.state = disk_state;
-            }
-            false
-        }
+    fn pipeline_in_progress(&self) -> bool {
+        self.lock_state().last_event.as_deref() == Some("transcribing")
     }
 
     fn start_record(&mut self) -> Result<String> {
@@ -546,14 +573,20 @@ impl Daemon {
             bail!("当前已经在录音中");
         }
         let recorder = Recorder::start(&self.config)?;
-        self.state.recording = true;
-        self.state.recorder_pid = Some(recorder.child.id());
-        self.state.audio_path = Some(recorder.audio_path.display().to_string());
-        self.state.last_event = Some("recording_started".into());
-        self.state.error = None;
-        self.state.save(&self.config.state_path())?;
+        {
+            let mut state = self.lock_state();
+            state.recording = true;
+            state.recorder_pid = Some(recorder.child.id());
+            state.audio_path = Some(recorder.audio_path.display().to_string());
+            state.last_event = Some("recording_started".into());
+            state.error = None;
+            if let Err(error) = state.save(&self.config.state_path()) {
+                recorder.cancel();
+                return Err(error);
+            }
+        }
         self.recorder = Some(recorder);
-        notify_event(&self.config, "OpenTyless", "开始录音").ok();
+        notify_progress(&self.config, "OpenTyless", "开始录音").ok();
         Ok("已开始录音".into())
     }
 
@@ -563,14 +596,24 @@ impl Daemon {
             .take()
             .ok_or_else(|| anyhow!("当前没有录音任务"))?;
         let audio_path = recorder.stop()?;
-        self.state.recording = false;
-        self.state.recorder_pid = None;
-        self.state.last_event = Some("transcribing".into());
-        self.state.audio_path = Some(audio_path.display().to_string());
-        self.state.error = None;
-        self.state.save(&self.config.state_path())?;
-        notify_event(&self.config, "OpenTyless", "正在转写").ok();
-        spawn_pipeline_job(self.config.clone(), audio_path.clone());
+        let job_id = self.latest_job_id.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut state = self.lock_state();
+            state.recording = false;
+            state.recorder_pid = None;
+            state.last_event = Some("transcribing".into());
+            state.audio_path = Some(audio_path.display().to_string());
+            state.error = None;
+            state.save(&self.config.state_path())?;
+        }
+        notify_progress(&self.config, "OpenTyless", "正在转写").ok();
+        spawn_pipeline_job(
+            self.config.clone(),
+            Arc::clone(&self.state),
+            Arc::clone(&self.latest_job_id),
+            job_id,
+            audio_path.clone(),
+        );
 
         Ok(format!("已停止录音，正在转写: {}", audio_path.display()))
     }
@@ -582,18 +625,27 @@ impl Daemon {
             .ok_or_else(|| anyhow!("当前没有录音任务"))?;
         let audio_path = recorder.cancel();
         fs::remove_file(&audio_path).ok();
-        self.state.recording = false;
-        self.state.recorder_pid = None;
-        self.state.audio_path = None;
-        self.state.last_event = Some("recording_cancelled".into());
-        self.state.error = None;
-        self.state.save(&self.config.state_path())?;
-        notify_event(&self.config, "OpenTyless", "已取消录音").ok();
+        {
+            let mut state = self.lock_state();
+            state.recording = false;
+            state.recorder_pid = None;
+            state.audio_path = None;
+            state.last_event = Some("recording_cancelled".into());
+            state.error = None;
+            state.save(&self.config.state_path())?;
+        }
+        notify_progress(&self.config, "OpenTyless", "已取消录音").ok();
         Ok("已取消录音".into())
     }
 }
 
-fn spawn_pipeline_job(config: Config, audio_path: PathBuf) {
+fn spawn_pipeline_job(
+    config: Config,
+    shared_state: Arc<Mutex<State>>,
+    latest_job_id: Arc<AtomicU64>,
+    job_id: u64,
+    audio_path: PathBuf,
+) {
     let state_path = config.state_path();
     thread::spawn(move || {
         let result: Result<(String, String, PathBuf)> = (|| {
@@ -602,34 +654,58 @@ fn spawn_pipeline_job(config: Config, audio_path: PathBuf) {
             pipeline.run(&audio_path)
         })();
 
-        let mut state = State::load(&state_path);
+        let is_latest = latest_job_id.load(Ordering::SeqCst) == job_id;
         match result {
             Ok((raw_text, polished_text, output_path)) => {
-                state.last_event = Some("pipeline_completed".into());
-                state.last_raw_text = Some(raw_text);
-                state.last_polished_text = Some(polished_text.clone());
-                state.last_output_path = Some(output_path.display().to_string());
-                state.error = None;
-                state.save(&state_path).ok();
-                match maybe_copy_to_clipboard(&config, &polished_text) {
-                    Ok(()) => {
-                        notify_event(&config, "OpenTyless", "转写成功").ok();
+                fs::remove_file(&audio_path).ok();
+                if is_latest {
+                    let mut state = shared_state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.last_raw_text = Some(raw_text);
+                    state.last_polished_text = Some(polished_text.clone());
+                    state.last_output_path = Some(output_path.display().to_string());
+                    if !state.recording {
+                        state.last_event = Some("pipeline_completed".into());
+                        state.error = None;
                     }
-                    Err(error) => {
-                        notify_event(
-                            &config,
-                            "OpenTyless",
-                            &format!("转写成功，但复制到剪贴板失败：{error}"),
-                        )
-                        .ok();
+                    state.save(&state_path).ok();
+                    drop(state);
+
+                    let preview = truncate_text(&polished_text, 80);
+                    if config.auto_copy {
+                        match copy_to_clipboard(&config, &polished_text) {
+                            Ok(()) => {
+                                notify_result(
+                                    &config,
+                                    "OpenTyless",
+                                    &format!("转写完成，已复制到剪贴板\n{preview}"),
+                                )
+                                .ok();
+                            }
+                            Err(error) => {
+                                notify_result(
+                                    &config,
+                                    "OpenTyless",
+                                    &format!("转写完成，但复制到剪贴板失败：{error}\n{preview}"),
+                                )
+                                .ok();
+                            }
+                        }
+                    } else {
+                        notify_result(&config, "OpenTyless", &format!("转写完成\n{preview}")).ok();
                     }
                 }
             }
             Err(error) => {
-                state.last_event = Some("pipeline_failed".into());
-                state.error = Some(error.to_string());
-                state.save(&state_path).ok();
-                notify_event(&config, "OpenTyless 错误", &error.to_string()).ok();
+                if is_latest {
+                    let mut state = shared_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !state.recording {
+                        state.last_event = Some("pipeline_failed".into());
+                        state.error = Some(error.to_string());
+                        state.save(&state_path).ok();
+                    }
+                    drop(state);
+                    notify_result(&config, "OpenTyless 错误", &error.to_string()).ok();
+                }
             }
         }
     });
@@ -646,7 +722,11 @@ fn main() -> Result<()> {
         Commands::Status => cmd_status(&config),
         Commands::Once(args) => cmd_once(config, args.seconds),
         Commands::TranscribeFile { audio, raw_only } => {
-            config.validate_inference()?;
+            if raw_only {
+                config.validate_asr()?;
+            } else {
+                config.validate_inference()?;
+            }
             ensure_audio_has_signal(&audio)?;
             let client = QwenClient::new(config)?;
             let raw = client.speech_to_text(&audio)?;
@@ -932,11 +1012,16 @@ fn cmd_logs(unit: &str, lines: usize) -> Result<()> {
 }
 
 fn cmd_tray(config: Config) -> Result<()> {
-    let handle = OpenTylessTray::new(config).spawn()?;
+    let handle = OpenTylessTray::new(config)
+        .assume_sni_available(true)
+        .spawn()?;
     loop {
         thread::sleep(Duration::from_secs(1));
-        let _ = handle.update(|tray| tray.refresh());
+        if handle.update(|tray| tray.refresh()).is_none() {
+            break;
+        }
     }
+    Ok(())
 }
 
 fn send_request(socket_path: &Path, request: &Request) -> Result<Response> {
@@ -1056,7 +1141,7 @@ fn extract_asr_text(value: &Value) -> Option<String> {
 fn build_asr_body(config: &Config, audio_path: &Path) -> Result<Value> {
     let audio_bytes = fs::read(audio_path)?;
     let audio_base64 = base64::engine::general_purpose::STANDARD.encode(audio_bytes);
-    let format = detect_audio_format(audio_path);
+    let (mime_subtype, format) = detect_audio_mime_and_format(audio_path);
     if config.uses_native_asr() {
         let mut messages = Vec::new();
         if !config.asr_context.is_empty() {
@@ -1065,7 +1150,7 @@ fn build_asr_body(config: &Config, audio_path: &Path) -> Result<Value> {
         }
         messages.push(
             json!({"role": "user", "content": [{"type": "input_audio", "input_audio": {
-                "data": format!("data:audio/{};base64,{}", format, audio_base64)
+                "data": format!("data:audio/{};base64,{}", mime_subtype, audio_base64)
             }}]}),
         );
         return Ok(
@@ -1081,7 +1166,7 @@ fn build_asr_body(config: &Config, audio_path: &Path) -> Result<Value> {
             "content": [{
                 "type": "input_audio",
                 "input_audio": {
-                    "data": format!("data:audio/{};base64,{}", format, audio_base64),
+                    "data": format!("data:audio/{};base64,{}", mime_subtype, audio_base64),
                     "format": format
                 }
             }]
@@ -1133,24 +1218,26 @@ fn build_flash_body(config: &Config, raw_text: &str, strict_retry: bool) -> Valu
 #[derive(Debug)]
 struct OpenTylessTray {
     config: Config,
-    recording: bool,
-    tooltip: String,
+    state: State,
+    daemon_online: bool,
 }
 
 impl OpenTylessTray {
     fn new(config: Config) -> Self {
         let state = State::load(&config.state_path());
+        let daemon_online =
+            process_running_with_name(&config.pid_path(), Some(env!("CARGO_PKG_NAME")));
         Self {
             config,
-            recording: state.recording,
-            tooltip: build_tray_tooltip(&state),
+            state,
+            daemon_online,
         }
     }
 
     fn refresh(&mut self) {
-        let state = State::load(&self.config.state_path());
-        self.recording = state.recording;
-        self.tooltip = build_tray_tooltip(&state);
+        self.state = State::load(&self.config.state_path());
+        self.daemon_online =
+            process_running_with_name(&self.config.pid_path(), Some(env!("CARGO_PKG_NAME")));
     }
 
     fn spawn_action(&self, action: TrayAction) {
@@ -1170,11 +1257,13 @@ impl OpenTylessTray {
                 }
                 TrayAction::ShowStatus => {
                     let state = State::load(&config.state_path());
-                    notify_event(&config, "OpenTyless 状态", &build_tray_tooltip(&state))
+                    let online =
+                        process_running_with_name(&config.pid_path(), Some(env!("CARGO_PKG_NAME")));
+                    notify_result(&config, "OpenTyless 状态", &build_tray_tooltip(&state, online))
                 }
             })();
             if let Err(error) = result {
-                let _ = notify_event(&config, "OpenTyless 错误", &error.to_string());
+                let _ = notify_result(&config, "OpenTyless 错误", &error.to_string());
             }
         });
     }
@@ -1191,30 +1280,44 @@ enum TrayAction {
 }
 
 impl ksni::Tray for OpenTylessTray {
+    const MENU_ON_ACTIVATE: bool = true;
+
     fn id(&self) -> String {
         "opentyless-tray".into()
     }
 
     fn title(&self) -> String {
-        if self.recording {
+        if !self.daemon_online {
+            "OpenTyless (服务未运行)".into()
+        } else if self.state.recording {
             "OpenTyless ● 录音中".into()
+        } else if self.state.last_event.as_deref() == Some("transcribing") {
+            "OpenTyless 正在转写".into()
+        } else if self.state.last_event.as_deref() == Some("pipeline_failed") {
+            "OpenTyless (上次失败)".into()
         } else {
             "OpenTyless".into()
         }
     }
 
     fn icon_name(&self) -> String {
-        if self.recording {
-            "audio-input-microphone-symbolic".into()
+        if !self.daemon_online {
+            "audio-input-microphone-muted-symbolic".into()
+        } else if self.state.recording {
+            "media-record".into()
+        } else if self.state.last_event.as_deref() == Some("transcribing") {
+            "emblem-synchronizing-symbolic".into()
+        } else if self.state.last_event.as_deref() == Some("pipeline_failed") {
+            "dialog-warning".into()
         } else {
-            "audio-input-microphone".into()
+            "audio-input-microphone-symbolic".into()
         }
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
             title: self.title(),
-            description: self.tooltip.clone(),
+            description: build_tray_tooltip(&self.state, self.daemon_online),
             icon_name: self.icon_name(),
             ..Default::default()
         }
@@ -1222,8 +1325,16 @@ impl ksni::Tray for OpenTylessTray {
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
-        let mut items: Vec<ksni::MenuItem<Self>> = Vec::new();
-        if self.recording {
+        let mut items: Vec<ksni::MenuItem<Self>> = vec![
+            StandardItem {
+                label: build_tray_status_label(&self.state, self.daemon_online),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+        ];
+        if self.state.recording {
             items.push(
                 StandardItem {
                     label: "停止录音".into(),
@@ -1299,9 +1410,48 @@ impl ksni::Tray for OpenTylessTray {
     }
 }
 
-fn build_tray_tooltip(state: &State) -> String {
+fn build_tray_status_label(state: &State, daemon_online: bool) -> String {
+    if !daemon_online {
+        return "状态：后台服务未运行".into();
+    }
+    if state.recording {
+        return "状态：● 正在录音".into();
+    }
+    if state.last_event.as_deref() == Some("transcribing") {
+        return "状态：正在转写…".into();
+    }
+    if state.last_event.as_deref() == Some("pipeline_failed") {
+        if let Some(error) = &state.error {
+            return format!("状态：上次失败（{}）", truncate_text(error, 36));
+        }
+        return "状态：上次失败".into();
+    }
+    if let Some(text) = &state.last_polished_text {
+        return format!("最近：{}", truncate_text(text, 36));
+    }
+    "状态：待命".into()
+}
+
+fn build_tray_tooltip(state: &State, daemon_online: bool) -> String {
+    if !daemon_online {
+        return "后台服务未运行，请先启动 opentyless.service。".into();
+    }
     if state.recording {
         return "正在录音；可停止并转写，或直接取消本次录音。".into();
+    }
+    if state.last_event.as_deref() == Some("transcribing") {
+        return "正在转写中，请稍候。".into();
+    }
+    if state.last_event.as_deref() == Some("pipeline_failed") {
+        let err = state.error.as_deref().unwrap_or("未知错误");
+        if let Some(text) = &state.last_polished_text {
+            return format!(
+                "上次转写失败：{}\n最近成功：{}",
+                truncate_text(err, 80),
+                truncate_text(text, 60)
+            );
+        }
+        return format!("上次转写失败：{}", truncate_text(err, 120));
     }
     if let Some(text) = &state.last_polished_text {
         return format!("最近结果：{}", truncate_text(text, 60));
@@ -1321,7 +1471,7 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
     result
 }
 
-fn detect_audio_format(audio_path: &Path) -> &'static str {
+fn detect_audio_mime_and_format(audio_path: &Path) -> (&'static str, &'static str) {
     match audio_path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -1329,11 +1479,11 @@ fn detect_audio_format(audio_path: &Path) -> &'static str {
         .to_ascii_lowercase()
         .as_str()
     {
-        "mp3" => "mpeg",
-        "wav" => "wav",
-        "ogg" => "ogg",
-        "m4a" => "m4a",
-        _ => "wav",
+        "mp3" => ("mpeg", "mp3"),
+        "wav" => ("wav", "wav"),
+        "ogg" => ("ogg", "ogg"),
+        "m4a" => ("m4a", "m4a"),
+        _ => ("wav", "wav"),
     }
 }
 
@@ -1371,23 +1521,23 @@ fn wav_peak_amplitude(audio_path: &Path) -> Result<Option<i32>> {
         let chunk_id = &bytes[cursor..cursor + 4];
         let chunk_size = u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into()?) as usize;
         cursor += 8;
-        if cursor + chunk_size > bytes.len() {
-            break;
-        }
-
-        let chunk = &bytes[cursor..cursor + chunk_size];
-        match chunk_id {
-            b"fmt " if chunk.len() >= 16 => {
-                audio_format = Some(u16::from_le_bytes(chunk[0..2].try_into()?));
-                bits_per_sample = Some(u16::from_le_bytes(chunk[14..16].try_into()?));
+        if chunk_id == b"data" {
+            let end = cursor.saturating_add(chunk_size).min(bytes.len());
+            data_chunk = Some(&bytes[cursor..end]);
+            if cursor.saturating_add(chunk_size) > bytes.len() {
+                break;
             }
-            b"data" => data_chunk = Some(chunk),
-            _ => {}
+        } else if cursor.saturating_add(chunk_size) > bytes.len() {
+            break;
+        } else if chunk_id == b"fmt " && chunk_size >= 16 {
+            let chunk = &bytes[cursor..cursor + chunk_size];
+            audio_format = Some(u16::from_le_bytes(chunk[0..2].try_into()?));
+            bits_per_sample = Some(u16::from_le_bytes(chunk[14..16].try_into()?));
         }
 
-        cursor += chunk_size;
+        cursor = cursor.saturating_add(chunk_size);
         if chunk_size % 2 == 1 {
-            cursor += 1;
+            cursor = cursor.saturating_add(1);
         }
     }
 
@@ -1610,7 +1760,7 @@ fn render_tray_service(_config: &Config) -> String {
          WorkingDirectory={}\n\
          EnvironmentFile=-{}\n\
          ExecStart={} tray\n\
-         Restart=always\n\
+         Restart=on-failure\n\
          RestartSec=3\n\
          \n\
          [Install]\n\
@@ -1729,58 +1879,124 @@ fn copy_to_clipboard(config: &Config, text: &str) -> Result<()> {
     spawn_command_with_stdin_detached(&command[0], &command[1..], text)
 }
 
-fn notify_event(config: &Config, summary: &str, body: &str) -> Result<()> {
+struct NotificationEvent {
+    summary: String,
+    body: String,
+    transient: bool,
+}
+
+fn notify_progress(config: &Config, summary: &str, body: &str) -> Result<()> {
+    enqueue_notification(config, summary, body, true)
+}
+
+fn notify_result(config: &Config, summary: &str, body: &str) -> Result<()> {
+    enqueue_notification(config, summary, body, false)
+}
+
+fn enqueue_notification(config: &Config, summary: &str, body: &str, transient: bool) -> Result<()> {
     if !config.enable_notifications {
         return Ok(());
     }
     // One worker preserves event order without blocking recording control on D-Bus.
-    // Reuse one notification so GNOME updates the banner instead of queuing old states.
-    static SENDER: OnceLock<mpsc::Sender<(String, String)>> = OnceLock::new();
+    // Transient progress notifications replace one slot; results and errors persist.
+    static SENDER: OnceLock<mpsc::Sender<NotificationEvent>> = OnceLock::new();
     let sender = SENDER.get_or_init(|| {
-        let (sender, receiver) = mpsc::channel::<(String, String)>();
+        let (sender, receiver) = mpsc::channel::<NotificationEvent>();
         thread::spawn(move || {
-            let mut notification_id = String::from("0");
-            while let Ok(mut event) = receiver.recv() {
-                // If delivery was slow, display the newest state, not stale events.
-                while let Ok(newer) = receiver.try_recv() {
-                    event = newer;
-                }
-                let output = Command::new("notify-send")
-                    .args([
-                        "--app-name=OpenTyless",
-                        "--transient",
-                        "--expire-time=2000",
-                        "--hint=string:x-canonical-private-synchronous:opentyless",
-                        "--print-id",
-                        "--replace-id",
-                        &notification_id,
-                        "--",
-                        &event.0,
-                        &event.1,
-                    ])
-                    .output();
-                match output {
-                    Ok(output) if output.status.success() => {
-                        if let Ok(id) = String::from_utf8_lossy(&output.stdout)
-                            .trim()
-                            .parse::<u32>()
-                        {
-                            notification_id = id.to_string();
+            let mut progress_id = String::from("0");
+            let mut pending: Option<NotificationEvent> = None;
+            loop {
+                let mut event = match pending.take() {
+                    Some(ev) => ev,
+                    None => match receiver.recv() {
+                        Ok(ev) => ev,
+                        Err(_) => break,
+                    },
+                };
+                if event.transient {
+                    while let Ok(newer) = receiver.try_recv() {
+                        if newer.transient {
+                            event = newer;
+                        } else {
+                            pending = Some(newer);
+                            break;
                         }
                     }
-                    Ok(output) => eprintln!(
-                        "发送通知失败：{}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ),
-                    Err(error) => eprintln!("发送通知失败：{error}"),
                 }
+                send_notification(&event, &mut progress_id);
             }
         });
         sender
     });
     sender
-        .send((summary.to_owned(), body.to_owned()))
+        .send(NotificationEvent {
+            summary: summary.to_owned(),
+            body: body.to_owned(),
+            transient,
+        })
         .map_err(|error| anyhow!("通知线程已停止：{error}"))
+}
+
+fn send_notification(event: &NotificationEvent, progress_id: &mut String) {
+    let mut command = Command::new("notify-send");
+    apply_desktop_env(&mut command);
+    if event.transient {
+        command.args([
+            "--app-name=OpenTyless",
+            "--transient",
+            "--expire-time=2000",
+            "--hint=string:x-canonical-private-synchronous:opentyless",
+            "--print-id",
+            "--replace-id",
+            progress_id.as_str(),
+            "--",
+            &event.summary,
+            &event.body,
+        ]);
+    } else {
+        command.args(["--app-name=OpenTyless", "--", &event.summary, &event.body]);
+    }
+    let mut child = match command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("发送通知失败：{error}");
+            return;
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            _ => {
+                child.kill().ok();
+                child.wait().ok();
+                eprintln!("发送通知失败：notify-send 超时");
+                return;
+            }
+        }
+    }
+    match child.wait_with_output() {
+        Ok(output) if output.status.success() => {
+            if event.transient {
+                if let Ok(id) = String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse::<u32>()
+                {
+                    *progress_id = id.to_string();
+                }
+            }
+        }
+        Ok(output) => eprintln!(
+            "发送通知失败：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(error) => eprintln!("发送通知失败：{error}"),
+    }
 }
 
 fn detect_clipboard_command(config: &Config) -> Option<Vec<String>> {
@@ -2173,13 +2389,12 @@ fn installed_env_path() -> PathBuf {
 }
 
 fn load_env_files() {
-    let cwd_env = PathBuf::from(".env");
-    if cwd_env.is_file() {
-        let _ = dotenvy::from_path(&cwd_env);
-    }
-    let installed = installed_env_path();
-    if installed.is_file() {
-        let _ = dotenvy::from_path(&installed);
+    for path in [PathBuf::from(".env"), installed_env_path()] {
+        if path.is_file() {
+            if let Err(error) = dotenvy::from_path(&path) {
+                eprintln!("警告: 解析环境文件失败 ({}): {error}", path.display());
+            }
+        }
     }
 }
 
@@ -2555,10 +2770,11 @@ mod tests {
         previous.save(&config.state_path()).unwrap();
 
         let daemon = Daemon::new(config).unwrap();
-        assert_eq!(daemon.state.last_polished_text.as_deref(), Some("整理"));
-        assert_eq!(daemon.state.last_raw_text.as_deref(), Some("原文"));
-        assert_eq!(daemon.state.last_event.as_deref(), Some("daemon_started"));
-        assert!(!daemon.state.recording);
+        let state = daemon.lock_state();
+        assert_eq!(state.last_polished_text.as_deref(), Some("整理"));
+        assert_eq!(state.last_raw_text.as_deref(), Some("原文"));
+        assert_eq!(state.last_event.as_deref(), Some("daemon_started"));
+        assert!(!state.recording);
     }
 
     #[test]
@@ -2685,12 +2901,12 @@ mod tests {
     }
 
     #[test]
-    fn render_tray_service_has_restart_always_and_depends_on_daemon() {
+    fn render_tray_service_restarts_on_failure_and_depends_on_daemon() {
         let config = sample_config();
         let unit = render_tray_service(&config);
         assert!(
-            unit.contains("Restart=always"),
-            "should have Restart=always"
+            unit.contains("Restart=on-failure"),
+            "should restart on failure without respawning after clean exit"
         );
         assert!(
             unit.contains("Wants=opentyless.service"),
@@ -2831,5 +3047,71 @@ mod tests {
 
         let error = ensure_daemon_runtime_ready(&config).unwrap_err();
         assert!(error.to_string().contains("daemon 已在运行中"));
+    }
+
+    #[test]
+    fn ensure_audio_has_signal_rejects_streaming_placeholder_silent_wav() {
+        let temp = tempdir().unwrap();
+        let wav = temp.path().join("streaming_silent.wav");
+        let mut bytes = Vec::with_capacity(44 + 3200);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&0x8000_0024u32.to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&16_000u32.to_le_bytes());
+        bytes.extend_from_slice(&(16_000u32 * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+        bytes.extend_from_slice(&vec![0u8; 3200]);
+        fs::write(&wav, bytes).unwrap();
+
+        let error = ensure_audio_has_signal(&wav).unwrap_err();
+        assert!(error.to_string().contains("录音近乎静音"));
+    }
+
+    #[test]
+    fn mp3_native_asr_uses_mpeg_mime_and_mp3_format() {
+        let temp = tempdir().unwrap();
+        let mp3 = temp.path().join("sample.mp3");
+        fs::write(&mp3, b"ID3dummy").unwrap();
+        let mut config = sample_config();
+        config.asr_model = "qwen-audio-3.1-asr-flash".into();
+        let body = build_asr_body(&config, &mp3).unwrap();
+        let data = body["input"]["messages"][0]["content"][0]["input_audio"]["data"]
+            .as_str()
+            .unwrap();
+        assert!(data.starts_with("data:audio/mpeg;base64,"));
+        assert_eq!(body["parameters"]["format"], "mp3");
+    }
+
+    #[test]
+    fn tray_status_label_and_icon_reflect_live_states() {
+        use ksni::Tray;
+        let mut tray = OpenTylessTray {
+            config: sample_config(),
+            state: State::default(),
+            daemon_online: false,
+        };
+        assert_eq!(tray.icon_name(), "audio-input-microphone-muted-symbolic");
+        assert!(build_tray_status_label(&tray.state, false).contains("未运行"));
+
+        tray.daemon_online = true;
+        tray.state.recording = true;
+        assert_eq!(tray.icon_name(), "media-record");
+        assert!(build_tray_status_label(&tray.state, true).contains("正在录音"));
+
+        tray.state.recording = false;
+        tray.state.last_event = Some("transcribing".into());
+        assert_eq!(tray.icon_name(), "emblem-synchronizing-symbolic");
+
+        tray.state.last_event = Some("pipeline_failed".into());
+        tray.state.error = Some("HTTP 400".into());
+        assert_eq!(tray.icon_name(), "dialog-warning");
+        assert!(build_tray_status_label(&tray.state, true).contains("HTTP 400"));
     }
 }

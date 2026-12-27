@@ -319,7 +319,7 @@ opentyless-rs status
 ## X11 鼠标侧键
 
 侧键 8 短按松开时粘贴：Tilix、GNOME Terminal、Konsole、Kitty、Warp、Herdr 等
-独立终端或终端类窗口发送 `Ctrl+Shift+V`，其他窗口发送 `Ctrl+V`。按住满 1 秒发送一次 `Enter`，继续
+独立终端或终端类窗口发送 `Ctrl+Shift+V`，其他窗口发送 `Ctrl+V`。按住满 0.5 秒发送一次 `Enter`（焦点窗口切换时取消发送），继续
 按住不会重复发送，松开也不会再粘贴。侧键 9 用于开始／停止录音。
 按窗口的 `WM_CLASS` 识别终端，不识别编辑器内嵌终端。
 

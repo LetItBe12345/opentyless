@@ -81,7 +81,7 @@ static int window_is_terminal(Display *display, Window window) {
     return result;
 }
 
-static int focused_terminal(Display *display) {
+static Window active_window(Display *display) {
     Atom active = XInternAtom(display, "_NET_ACTIVE_WINDOW", True);
     Atom type;
     int format;
@@ -95,11 +95,16 @@ static int focused_terminal(Display *display) {
         if (type == XA_WINDOW && format == 32 && count == 1 && data)
             window = *(Window *)data;
         if (data) XFree(data);
-        if (window != None) return window_is_terminal(display, window);
+        if (window != None) return window;
     }
-    Window window;
+    Window window = None;
     int revert;
     XGetInputFocus(display, &window, &revert);
+    return window;
+}
+
+static int focused_terminal(Display *display) {
+    Window window = active_window(display);
     for (int depth = 0; depth < 32 && window != None && window != PointerRoot; ++depth) {
         if (window_is_terminal(display, window)) return 1;
         Window root, parent, *children = NULL;
@@ -169,6 +174,7 @@ int main(int argc, char **argv) {
     int paste_held = 0;
     int enter_sent = 0;
     long long enter_deadline = 0;
+    Window press_window = None;
     struct pollfd connection = { .fd = ConnectionNumber(display), .events = POLLIN };
 
     for (;;) {
@@ -177,7 +183,9 @@ int main(int argc, char **argv) {
             if (paste_held && !enter_sent) {
                 long long remaining = enter_deadline - monotonic_ms();
                 if (remaining <= 0) {
-                    send_enter(display);
+                    if (press_window == None || active_window(display) == press_window) {
+                        send_enter(display);
+                    }
                     enter_sent = 1;
                     continue;
                 }
@@ -200,13 +208,20 @@ int main(int argc, char **argv) {
             if (event.type == ButtonPress && !paste_held) {
                 paste_held = 1;
                 enter_sent = 0;
+                press_window = active_window(display);
                 enter_deadline = monotonic_ms() + LONG_PRESS_MS;
             } else if (event.type == ButtonRelease && paste_held) {
                 if (!enter_sent) {
-                    if (monotonic_ms() >= enter_deadline) send_enter(display);
-                    else paste_clipboard(display);
+                    if (monotonic_ms() >= enter_deadline) {
+                        if (press_window == None || active_window(display) == press_window) {
+                            send_enter(display);
+                        }
+                    } else {
+                        paste_clipboard(display);
+                    }
                 }
                 paste_held = 0;
+                press_window = None;
             }
         } else if (event.type == ButtonPress && event.xbutton.button == 9) {
             toggle_recording();
