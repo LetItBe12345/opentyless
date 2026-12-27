@@ -1293,8 +1293,6 @@ impl ksni::Tray for OpenTylessTray {
             "OpenTyless ● 录音中".into()
         } else if self.state.last_event.as_deref() == Some("transcribing") {
             "OpenTyless 正在转写".into()
-        } else if self.state.last_event.as_deref() == Some("pipeline_failed") {
-            "OpenTyless (上次失败)".into()
         } else {
             "OpenTyless".into()
         }
@@ -1307,8 +1305,6 @@ impl ksni::Tray for OpenTylessTray {
             "media-record".into()
         } else if self.state.last_event.as_deref() == Some("transcribing") {
             "emblem-synchronizing-symbolic".into()
-        } else if self.state.last_event.as_deref() == Some("pipeline_failed") {
-            "dialog-warning".into()
         } else {
             "audio-input-microphone-symbolic".into()
         }
@@ -1420,14 +1416,8 @@ fn build_tray_status_label(state: &State, daemon_online: bool) -> String {
     if state.last_event.as_deref() == Some("transcribing") {
         return "状态：正在转写…".into();
     }
-    if state.last_event.as_deref() == Some("pipeline_failed") {
-        if let Some(error) = &state.error {
-            return format!("状态：上次失败（{}）", truncate_text(error, 36));
-        }
-        return "状态：上次失败".into();
-    }
     if let Some(text) = &state.last_polished_text {
-        return format!("最近：{}", truncate_text(text, 36));
+        return format!("最近：{}", truncate_text(text, 18));
     }
     "状态：待命".into()
 }
@@ -1446,12 +1436,15 @@ fn build_tray_tooltip(state: &State, daemon_online: bool) -> String {
         let err = state.error.as_deref().unwrap_or("未知错误");
         if let Some(text) = &state.last_polished_text {
             return format!(
-                "上次转写失败：{}\n最近成功：{}",
-                truncate_text(err, 80),
-                truncate_text(text, 60)
+                "待命中，可继续录音。\n最近结果：{}\n最近一次未完成：{}",
+                truncate_text(text, 60),
+                truncate_text(err, 80)
             );
         }
-        return format!("上次转写失败：{}", truncate_text(err, 120));
+        return format!(
+            "待命中，可继续录音。\n最近一次未完成：{}",
+            truncate_text(err, 100)
+        );
     }
     if let Some(text) = &state.last_polished_text {
         return format!("最近结果：{}", truncate_text(text, 60));
@@ -3111,7 +3104,8 @@ mod tests {
 
         tray.state.last_event = Some("pipeline_failed".into());
         tray.state.error = Some("HTTP 400".into());
-        assert_eq!(tray.icon_name(), "dialog-warning");
-        assert!(build_tray_status_label(&tray.state, true).contains("HTTP 400"));
+        assert_eq!(tray.icon_name(), "audio-input-microphone-symbolic");
+        assert_eq!(build_tray_status_label(&tray.state, true), "状态：待命");
+        assert!(build_tray_tooltip(&tray.state, true).contains("待命中"));
     }
 }
