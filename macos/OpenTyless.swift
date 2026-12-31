@@ -241,6 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   var hudLabel: NSTextField?
   var hudTimeLabel: NSTextField?
   var hudHide: DispatchWorkItem?
+  var hudPresentation: UInt = 0
 
   var hotkey: EventHotKeyRef?
   var handler: EventHandlerRef?
@@ -724,6 +725,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   func showPill(_ kind: PillKind, duration: TimeInterval? = nil) {
     hudHide?.cancel()
     hudHide = nil
+    hudPresentation &+= 1
+    let presentation = hudPresentation
     let panel = ensurePill()
     hudDot?.isHidden = true
     setRecordingPulse(false)
@@ -789,25 +792,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     panel.orderFrontRegardless()
 
     guard let duration else { return }
-    let work = DispatchWorkItem { [weak self] in self?.dismissPill() }
+    let work = DispatchWorkItem { [weak self] in
+      self?.dismissPill(ifCurrent: presentation)
+    }
     hudHide = work
     DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
   }
 
-  private func dismissPill() {
-    guard let panel = hud, panel.isVisible else { return }
-    let hideTask = hudHide
+  private func dismissPill(ifCurrent presentation: UInt? = nil) {
+    if let presentation, presentation != hudPresentation { return }
+    hudHide?.cancel()
+    hudHide = nil
     setRecordingPulse(false)
-    NSAnimationContext.runAnimationGroup(
-      { context in
-        context.duration = 0.22
-        panel.animator().alphaValue = 0.0
-      },
-      completionHandler: { [weak self, weak panel] in
-        if self?.hudHide === hideTask, panel?.alphaValue == 0.0 {
-          panel?.orderOut(nil)
-        }
-      })
+    guard let panel = hud else { return }
+    panel.alphaValue = 0.0
+    panel.orderOut(nil)
   }
 
   // MARK: - Modern Native Settings Window
