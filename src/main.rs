@@ -265,13 +265,13 @@ mod tests {
     use base64::Engine;
     use tempfile::tempdir;
 
+    use crate::config::FlashTerm;
     use crate::config::test_support::{env_lock, sample_config};
     use crate::daemon::{process_running, process_running_with_name};
     use crate::desktop::{
         clipboard_command_candidates, derive_runtime_dir_from_dbus_bus, parse_environment_lines,
         render_service, render_tray_service, should_detach_stdin_command,
     };
-    use crate::config::FlashTerm;
     use crate::pipeline::{
         MAX_FLASH_HINTS, build_asr_body, build_flash_body, extract_asr_text, extract_text,
         normalize_cleanup_text, polished_output_looks_like_answer, select_spelling_hints,

@@ -14,7 +14,7 @@ use crate::audio_chunks::for_each_chunk;
 use crate::config::{Config, FlashTerm, merge_json_object};
 
 pub const MAX_FLASH_HINTS: usize = 12;
-const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 3;
 const ASR_REQUEST_TIMEOUT_SECS: u64 = 120;
 const TRANSIENT_RETRY_DELAY_MS: u64 = 150;
 
@@ -162,7 +162,7 @@ impl QwenClient {
             .send()
         {
             Ok(resp) => resp,
-            Err(err) if (err.is_connect() || err.is_request()) && !err.is_timeout() => {
+            Err(err) if err.is_connect() || (err.is_request() && !err.is_timeout()) => {
                 thread::sleep(Duration::from_millis(TRANSIENT_RETRY_DELAY_MS));
                 self.client
                     .post(url)
@@ -224,13 +224,7 @@ impl Pipeline {
                 ),
                 Err(err) => {
                     let sanitized = self.client.config.redact_secrets(&err.to_string());
-                    (
-                        raw_text.trim().to_string(),
-                        0,
-                        false,
-                        true,
-                        Some(sanitized),
-                    )
+                    (raw_text.trim().to_string(), 0, false, true, Some(sanitized))
                 }
             };
         let flash_ms = flash_start.elapsed().as_millis();
@@ -278,6 +272,10 @@ fn unique_output_md_path(output_dir: &Path) -> PathBuf {
 fn has_substantive_content(text: &str) -> bool {
     text.chars()
         .any(|ch| ch.is_alphanumeric() || is_cjk_char(ch))
+}
+
+pub fn is_empty_speech_error(message: &str) -> bool {
+    message.contains("ASR_RESPONSE_HAVE_NO_WORDS") || message.contains("录音近乎静音")
 }
 
 fn extract_api_error_detail(raw_body: &str) -> String {
@@ -657,7 +655,11 @@ pub fn select_spelling_hints(raw_text: &str, terms: &[FlashTerm]) -> Vec<String>
         }
     }
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(b.2)));
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(b.2))
+    });
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (_, _, term) in scored {
@@ -821,9 +823,7 @@ fn is_tight_ascii_fuzzy_match(term_norm: &str, cand_norm: &str) -> bool {
     }
     let dist = levenshtein_ascii(term_norm.as_bytes(), cand_norm.as_bytes());
     dist == 1
-        || (term_norm.len() >= 8
-            && dist == 2
-            && term_norm.as_bytes()[0] == cand_norm.as_bytes()[0])
+        || (term_norm.len() >= 8 && dist == 2 && term_norm.as_bytes()[0] == cand_norm.as_bytes()[0])
 }
 
 fn levenshtein_ascii(a: &[u8], b: &[u8]) -> usize {

@@ -4,8 +4,6 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -17,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::desktop::{maybe_copy_to_clipboard, notify_event};
-use crate::pipeline::{Pipeline, PipelineRunResult};
+use crate::pipeline::{Pipeline, PipelineRunResult, is_empty_speech_error};
 use crate::recorder::{Recorder, cleanup_empty_recordings, save_recording};
 use crate::state::State;
 
@@ -81,6 +79,7 @@ impl Daemon {
             last_event: Some("daemon_started".into()),
             last_raw_text: previous.last_raw_text,
             last_polished_text: previous.last_polished_text,
+            fell_back_to_raw: previous.fell_back_to_raw,
             last_output_path: previous.last_output_path,
             ..State::default()
         };
@@ -375,6 +374,7 @@ fn spawn_pipeline_job(
                     state.last_polished_text = Some(outcome.polished_text.clone());
                     state.last_output_path = Some(outcome.output_path.display().to_string());
                     state.clipboard_copied = Some(clipboard_ok);
+                    state.fell_back_to_raw = Some(outcome.fell_back_to_raw);
                     state.error = copy_error.clone();
                     state.save(&state_path).ok();
                 }
@@ -411,15 +411,31 @@ fn spawn_pipeline_job(
             }
             Err(error) => {
                 let message = config.redact_secrets(&error.to_string());
-                eprintln!("{} pipeline failed: {message}", Local::now().to_rfc3339());
-                {
-                    let mut state = shared_state.lock().unwrap();
-                    state.last_event = Some("pipeline_failed".into());
-                    state.audio_path = None;
-                    state.error = Some(message.clone());
-                    state.save(&state_path).ok();
+                if is_empty_speech_error(&message) {
+                    println!(
+                        "{} pipeline skipped (no speech detected): {message}",
+                        Local::now().to_rfc3339()
+                    );
+                    {
+                        let mut state = shared_state.lock().unwrap();
+                        state.last_event = Some("pipeline_empty".into());
+                        state.audio_path = None;
+                        state.error = None;
+                        state.save(&state_path).ok();
+                    }
+                    notify_event(&config, "OpenTyless", "未检测到语音").ok();
+                } else {
+                    eprintln!("{} pipeline failed: {message}", Local::now().to_rfc3339());
+                    {
+                        let mut state = shared_state.lock().unwrap();
+                        state.last_event = Some("pipeline_failed".into());
+                        state.audio_path = None;
+                        state.fell_back_to_raw = None;
+                        state.error = Some(message.clone());
+                        state.save(&state_path).ok();
+                    }
+                    notify_event(&config, "OpenTyless 错误", &message).ok();
                 }
-                notify_event(&config, "OpenTyless 错误", &message).ok();
             }
         }
     });
@@ -492,17 +508,21 @@ pub fn pid_matches_expected_process(pid: u32, expected_name: Option<&str>) -> bo
     let Some(expected) = expected_name else {
         return true;
     };
-    Command::new("/bin/ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            Path::new(String::from_utf8_lossy(&o.stdout).trim())
-                .file_name()
-                .is_some_and(|n| n == expected)
-        })
-        .unwrap_or(false)
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len() as u32,
+        )
+    };
+    if len <= 0 {
+        return false;
+    }
+    let raw = String::from_utf8_lossy(&buf[..len as usize]);
+    Path::new(raw.trim_end_matches('\0'))
+        .file_name()
+        .is_some_and(|name| name == expected)
 }
 
 pub fn daemon_running(config: &Config) -> bool {

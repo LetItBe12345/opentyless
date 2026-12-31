@@ -132,14 +132,25 @@ func isDaemonProcessAlive(_ pid: Int32) -> Bool {
 final class RecorderSession {
   var recorder: AVAudioRecorder?
   var signals: [DispatchSourceSignal] = []
+  var stopping = false
   func start(path: String) {
     umask(0o077)
     for number in [SIGINT, SIGTERM] {
       signal(number, SIG_IGN)
       let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
       source.setEventHandler { [weak self] in
-        self?.recorder?.stop()
-        exit(0)
+        guard let self else { exit(0) }
+        if number == SIGTERM || self.stopping {
+          self.recorder?.stop()
+          exit(0)
+        }
+        self.stopping = true
+        // Drain trailing CoreAudio input buffer (~120ms) so the final syllable
+        // spoken right as the stop hotkey/button is pressed is not clipped.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+          self.recorder?.stop()
+          exit(0)
+        }
       }
       source.resume()
       signals.append(source)
@@ -476,8 +487,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
           showPill(.warning("复制失败"), duration: 2.2)
         } else {
           let copied = state["clipboard_copied"] as? Bool == true
-          showPill(.success(copied ? "已复制" : "已完成"), duration: copied ? 2 : 1.3)
+          let rawFallback = state["fell_back_to_raw"] as? Bool == true
+          let label =
+            copied
+            ? (rawFallback ? "已复制（原文）" : "已复制")
+            : (rawFallback ? "已完成（原文）" : "已完成")
+          showPill(.success(label), duration: copied ? 2 : 1.3)
         }
+      case "pipeline_empty":
+        showPill(.neutral("未检测到语音"), duration: 1.2)
       case "recording_saved":
         showPill(.success("音频已保存"), duration: 1.3)
       case "recording_cancelled":
@@ -1269,9 +1287,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       if enabled {
         do {
           for name in ["daemon", "tray"] {
-            try FileManager.default.removeItem(
-              at: home.appendingPathComponent("Library/LaunchAgents/local.opentyless.\(name).plist")
-            )
+            let plistURL = home.appendingPathComponent(
+              "Library/LaunchAgents/local.opentyless.\(name).plist")
+            if FileManager.default.fileExists(atPath: plistURL.path) {
+              try FileManager.default.removeItem(at: plistURL)
+            }
           }
         } catch { result = (-1, error.localizedDescription) }
       } else {

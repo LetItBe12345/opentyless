@@ -17,6 +17,8 @@ pub struct State {
     pub last_raw_text: Option<String>,
     pub last_polished_text: Option<String>,
     pub clipboard_copied: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fell_back_to_raw: Option<bool>,
     pub last_output_path: Option<String>,
     pub error: Option<String>,
 }

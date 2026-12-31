@@ -24,6 +24,7 @@ struct Harness {
 enum MockBehavior {
     Success,
     ServerError,
+    NoWords,
     FlashError,
     SlowSuccess,
     LongRecording,
@@ -40,7 +41,7 @@ fn debug_exe() -> PathBuf {
 fn handle_connection(mut stream: TcpStream, behavior: MockBehavior, request_index: usize) {
     match behavior {
         MockBehavior::SlowSuccess => thread::sleep(Duration::from_millis(800)),
-        MockBehavior::ServerError | MockBehavior::FlashError => {}
+        MockBehavior::ServerError | MockBehavior::NoWords | MockBehavior::FlashError => {}
         MockBehavior::Success | MockBehavior::LongRecording => {}
     }
 
@@ -77,6 +78,18 @@ fn handle_connection(mut stream: TcpStream, behavior: MockBehavior, request_inde
         let response_body = r#"{"error":{"message":"mock asr failed"}}"#;
         let response = format!(
             "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_body.len(),
+            response_body
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        return;
+    }
+
+    if matches!(behavior, MockBehavior::NoWords) {
+        let response_body =
+            r#"{"code":"ASR_RESPONSE_HAVE_NO_WORDS","message":"ASR_RESPONSE_HAVE_NO_WORDS"}"#;
+        let response = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             response_body.len(),
             response_body
         );
@@ -1072,6 +1085,7 @@ fn flash_failure_falls_back_to_raw_and_logs_stage_timings() {
     let status: serde_json::Value = serde_json::from_str(&status_raw).unwrap();
     assert_eq!(status["last_raw_text"], "测试语音原文");
     assert_eq!(status["last_polished_text"], "测试语音原文");
+    assert_eq!(status["fell_back_to_raw"], true);
     assert!(
         status["error"].is_null(),
         "Flash fallback must not set clipboard error state: {status_raw}"
@@ -1088,6 +1102,60 @@ fn flash_failure_falls_back_to_raw_and_logs_stage_timings() {
     assert!(
         stderr.contains("flash failed, fell back to raw") && stderr.contains("mock flash failed"),
         "{stderr}"
+    );
+
+    daemon.kill().ok();
+    daemon.wait().ok();
+    server.join().unwrap();
+}
+
+#[test]
+fn no_words_asr_sets_pipeline_empty_without_error_or_clobbering_last_result() {
+    let harness = Harness::new();
+    harness.looping_recorder();
+    fs::create_dir_all(&harness.state_dir).unwrap();
+    fs::write(
+        harness.status_path(),
+        r#"{"recording":false,"last_raw_text":"上一条原文","last_polished_text":"上一条精修"}"#,
+    )
+    .unwrap();
+
+    let (addr, server) = spawn_mock_server(MockBehavior::NoWords, 1);
+    let stdout_path = harness.run_dir.join("daemon.out");
+    let stderr_path = harness.run_dir.join("daemon.err");
+    let mut daemon = harness
+        .base_command(&["daemon"])
+        .env("ASR_API_URL", format!("http://{addr}/chat/completions"))
+        .env("FLASH_API_URL", format!("http://{addr}/chat/completions"))
+        .env("ASR_API_KEY", "test")
+        .env("FLASH_API_KEY", "test")
+        .stdout(Stdio::from(fs::File::create(&stdout_path).unwrap()))
+        .stderr(Stdio::from(fs::File::create(&stderr_path).unwrap()))
+        .spawn()
+        .unwrap();
+    wait_for(&harness.socket_path);
+
+    assert_success(&harness.run(&["start-record"]));
+    wait_for_state_audio(&harness.status_path());
+    assert_success(&harness.run_with_keys(&["stop-record"]));
+
+    let status_raw = wait_for_event(&harness.status_path(), "pipeline_empty");
+    let status: serde_json::Value = serde_json::from_str(&status_raw).unwrap();
+    assert!(
+        status["error"].is_null(),
+        "no-words must not set error: {status_raw}"
+    );
+    assert_eq!(status["last_polished_text"], "上一条精修");
+
+    let stdout = fs::read_to_string(&stdout_path).unwrap();
+    assert!(
+        stdout.contains("pipeline skipped (no speech detected)"),
+        "{stdout}"
+    );
+    let stderr = fs::read_to_string(&stderr_path).unwrap();
+    assert!(
+        !stderr.contains("pipeline failed"),
+        "no-words should not spam error log: {stderr}"
     );
 
     daemon.kill().ok();

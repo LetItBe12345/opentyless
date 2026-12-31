@@ -80,10 +80,16 @@ fn render_agent(executable: &Path, config_dir: &Path, logs: &Path, tray: bool) -
             .into(),
     );
     let mut env = plist::Dictionary::new();
-    if let Some(home) = std::env::var_os("HOME") {
+    let home_os = std::env::var_os("HOME");
+    let home_path = home_os.as_deref().map(Path::new);
+    if let Some(ref home) = home_os {
         env.insert("HOME".into(), home.to_string_lossy().into_owned().into());
     }
-    for name in ["PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"] {
+    env.insert(
+        "PATH".into(),
+        sanitized_launchd_path(std::env::var("PATH").ok().as_deref(), home_path).into(),
+    );
+    for name in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"] {
         if let Ok(value) = std::env::var(name) {
             env.insert(name.into(), value.into());
         }
@@ -94,6 +100,47 @@ fn render_agent(executable: &Path, config_dir: &Path, logs: &Path, tray: bool) -
     env.insert("LC_CTYPE".into(), "en_US.UTF-8".into());
     d.insert("EnvironmentVariables".into(), plist::Value::Dictionary(env));
     plist::Value::Dictionary(d)
+}
+
+fn sanitized_launchd_path(raw_path: Option<&str>, home: Option<&Path>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |entry: String| {
+        if !entry.is_empty() && !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    };
+    if let Some(raw) = raw_path {
+        for part in raw.split(':') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains("/.t3/userdata/")
+                || trimmed.contains("/antigravity-acp/")
+                || trimmed.starts_with("/tmp/")
+                || trimmed.starts_with("/private/tmp/")
+                || trimmed.starts_with("/var/folders/")
+            {
+                continue;
+            }
+            push_unique(trimmed.to_string());
+        }
+    }
+    if let Some(h) = home {
+        push_unique(h.join(".local/bin").display().to_string());
+    }
+    for fallback in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        push_unique(fallback.to_string());
+    }
+    entries.join(":")
 }
 
 fn rotate_logs_if_oversized(logs_dir: &Path) {
@@ -438,5 +485,15 @@ mod tests {
             assert_eq!(d["KeepAlive"].as_boolean(), Some(!tray));
             assert_eq!(d["RunAtLoad"].as_boolean(), Some(true));
         }
+    }
+
+    #[test]
+    fn launch_agent_path_strips_ephemeral_harness_dirs() {
+        let raw = "/Users/a/.t3/userdata/providers/antigravity/antigravity-acp/bin:/tmp/x:/opt/homebrew/bin:/usr/bin:/opt/homebrew/bin";
+        let cleaned = sanitized_launchd_path(Some(raw), Some(Path::new("/Users/a")));
+        assert!(!cleaned.contains("antigravity-acp"), "{cleaned}");
+        assert!(!cleaned.contains("/tmp/x"), "{cleaned}");
+        assert!(cleaned.contains("/Users/a/.local/bin"), "{cleaned}");
+        assert!(cleaned.contains("/opt/homebrew/bin"), "{cleaned}");
     }
 }
