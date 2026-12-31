@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::desktop::{maybe_copy_to_clipboard, notify_event};
-use crate::pipeline::Pipeline;
+use crate::pipeline::{Pipeline, PipelineRunResult};
 use crate::recorder::{Recorder, cleanup_empty_recordings, save_recording};
 use crate::state::State;
 
@@ -62,6 +62,7 @@ pub struct Response {
 
 pub struct Daemon {
     pub config: Config,
+    pipeline: Pipeline,
     pub state: Arc<Mutex<State>>,
     transcribing: Arc<AtomicBool>,
     recorder: Option<Recorder>,
@@ -71,6 +72,7 @@ impl Daemon {
     pub fn new(config: Config) -> Result<Self> {
         fs::create_dir_all(&config.run_dir)?;
         fs::create_dir_all(&config.state_dir)?;
+        let pipeline = Pipeline::new(config.clone())?;
         let previous = State::load(&config.state_path());
         let state = State {
             pid: Some(std::process::id()),
@@ -86,6 +88,7 @@ impl Daemon {
         fs::write(config.pid_path(), std::process::id().to_string())?;
         Ok(Self {
             config,
+            pipeline,
             state: Arc::new(Mutex::new(state)),
             transcribing: Arc::new(AtomicBool::new(false)),
             recorder: None,
@@ -293,7 +296,7 @@ impl Daemon {
         })?;
         notify_event(&self.config, "OpenTyless", "正在转写").ok();
         spawn_pipeline_job(
-            self.config.clone(),
+            self.pipeline.clone(),
             Arc::clone(&self.state),
             Arc::clone(&self.transcribing),
             audio_path.clone(),
@@ -330,27 +333,34 @@ impl Drop for TranscribingResetGuard {
 }
 
 fn spawn_pipeline_job(
-    config: Config,
+    pipeline: Pipeline,
     shared_state: Arc<Mutex<State>>,
     transcribing: Arc<AtomicBool>,
     audio_path: PathBuf,
 ) {
+    let config = pipeline.client.config.clone();
     let state_path = config.state_path();
     thread::spawn(move || {
         let _reset_guard = TranscribingResetGuard(transcribing);
         println!("{} pipeline started", Local::now().to_rfc3339());
-        let result: Result<(String, String, PathBuf)> = (|| {
+        let result: Result<PipelineRunResult> = (|| {
             config.validate_inference()?;
-            let pipeline = Pipeline::new(config.clone())?;
-            pipeline.run(&audio_path)
+            pipeline.run_with_meta(&audio_path)
         })();
 
         // Remove the temporary recording from run_dir once processed.
         fs::remove_file(&audio_path).ok();
 
         match result {
-            Ok((raw_text, polished_text, output_path)) => {
-                let copied = maybe_copy_to_clipboard(&config, &polished_text);
+            Ok(outcome) => {
+                if let Some(ref flash_err) = outcome.flash_error {
+                    eprintln!(
+                        "{} flash failed, fell back to raw: {flash_err}",
+                        Local::now().to_rfc3339()
+                    );
+                }
+
+                let copied = maybe_copy_to_clipboard(&config, &outcome.polished_text);
                 let clipboard_ok = config.auto_copy && copied.is_ok();
                 let copy_error = copied
                     .as_ref()
@@ -361,25 +371,37 @@ fn spawn_pipeline_job(
                     let mut state = shared_state.lock().unwrap();
                     state.last_event = Some("pipeline_completed".into());
                     state.audio_path = None;
-                    state.last_raw_text = Some(raw_text);
-                    state.last_polished_text = Some(polished_text.clone());
-                    state.last_output_path = Some(output_path.display().to_string());
+                    state.last_raw_text = Some(outcome.raw_text);
+                    state.last_polished_text = Some(outcome.polished_text.clone());
+                    state.last_output_path = Some(outcome.output_path.display().to_string());
                     state.clipboard_copied = Some(clipboard_ok);
                     state.error = copy_error.clone();
                     state.save(&state_path).ok();
                 }
 
                 println!(
-                    "{} pipeline completed; text_chars={}; clipboard_copied={}; output={}",
+                    "{} pipeline completed; text_chars={}; clipboard_copied={}; asr_ms={}; flash_ms={}; total_ms={}; hints={}; strict_retry={}; fell_back_to_raw={}; flash_fallback={}; output={}",
                     Local::now().to_rfc3339(),
-                    polished_text.chars().count(),
+                    outcome.polished_text.chars().count(),
                     clipboard_ok,
-                    output_path.display()
+                    outcome.asr_ms,
+                    outcome.flash_ms,
+                    outcome.total_ms,
+                    outcome.hints_count,
+                    outcome.strict_retry,
+                    outcome.fell_back_to_raw,
+                    outcome.flash_error.is_some(),
+                    outcome.output_path.display()
                 );
 
                 match copy_error {
                     None => {
-                        notify_event(&config, "OpenTyless", "转写成功").ok();
+                        let note = if outcome.flash_error.is_some() {
+                            "转写完成（精修失败，已回退原文）"
+                        } else {
+                            "转写成功"
+                        };
+                        notify_event(&config, "OpenTyless", note).ok();
                     }
                     Some(message) => {
                         eprintln!("clipboard copy failed: {message}");

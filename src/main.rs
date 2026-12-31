@@ -10,6 +10,8 @@ mod recorder;
 mod state;
 
 use std::fs;
+use std::io::Read;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -18,7 +20,7 @@ use serde_json::json;
 
 use crate::cli::Cli;
 pub(crate) use crate::cli::Commands;
-use crate::config::{Config, current_session_type, installed_env_path};
+use crate::config::{Config, FlashVocabOverride, current_session_type, installed_env_path};
 use crate::daemon::{Daemon, Request, daemon_running, ensure_daemon_runtime_ready, send_request};
 use crate::desktop::{
     cmd_install_gnome_shortcut, cmd_install_service, cmd_install_tray_autostart,
@@ -32,7 +34,23 @@ use crate::state::State;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config = Config::load()?;
+    let config = match &cli.command {
+        Commands::PolishText {
+            no_flash_vocab,
+            flash_vocab_file,
+            ..
+        } => {
+            let override_mode = if *no_flash_vocab {
+                FlashVocabOverride::Disabled
+            } else if let Some(path) = flash_vocab_file {
+                FlashVocabOverride::File(path.clone())
+            } else {
+                FlashVocabOverride::Env
+            };
+            Config::load_with_vocab_options(false, override_mode)?
+        }
+        _ => Config::load()?,
+    };
     #[cfg(target_os = "macos")]
     if let Some(result) = macos::handle_command(&cli.command, &config) {
         return result;
@@ -58,6 +76,7 @@ fn main() -> Result<()> {
             println!("{}", json!({"raw": raw, "polished": polished}));
             Ok(())
         }
+        Commands::PolishText { text, file, .. } => cmd_polish_text(config, text, file),
         Commands::Doctor => cmd_doctor(&config),
         Commands::CheckConfig => config.validate_inference(),
         Commands::InstallService(args) => cmd_install_service(&config, args.enable),
@@ -128,6 +147,33 @@ fn cmd_once(config: Config, seconds: u64) -> Result<()> {
     Ok(())
 }
 
+fn cmd_polish_text(config: Config, text: Option<String>, file: Option<PathBuf>) -> Result<()> {
+    config.validate_flash()?;
+    let raw = match (text, file) {
+        (Some(_), Some(_)) => bail!("text 与 --file 不能同时指定"),
+        (Some(t), None) => t,
+        (None, Some(path)) => fs::read_to_string(&path)?,
+        (None, None) => {
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            buf
+        }
+    };
+    let client = QwenClient::new(config)?;
+    let outcome = client.polish_text_with_meta(&raw)?;
+    println!(
+        "{}",
+        json!({
+            "raw": raw.trim(),
+            "polished": outcome.text,
+            "hints": outcome.hints,
+            "strict_retry": outcome.strict_retry,
+            "fell_back_to_raw": outcome.fell_back_to_raw,
+        })
+    );
+    Ok(())
+}
+
 fn cmd_doctor(config: &Config) -> Result<()> {
     let session = current_session_type().unwrap_or_else(|| "unknown".into());
     println!("录音命令: {}", detect_recorder_preview(config)?);
@@ -153,8 +199,18 @@ fn cmd_doctor(config: &Config) -> Result<()> {
         "ASR vocabulary terms: {}",
         config.asr_vocabulary.as_object().map_or(0, |v| v.len())
     );
+    println!("Flash vocabulary terms: {}", config.flash_vocabulary.len());
     println!("ASR effective url: {}", config.asr_url());
     println!("Flash effective url: {}", config.flash_url());
+    println!(
+        "HTTP_NO_PROXY: {}",
+        if config.http_no_proxy {
+            "true"
+        } else {
+            "false"
+        }
+    );
+    println!("FLASH_TIMEOUT_SECS: {}", config.flash_timeout_secs);
     println!("RUN_DIR: {}", config.run_dir.display());
     println!("STATE_DIR: {}", config.state_dir.display());
     println!("SOCKET_PATH: {}", config.socket_path.display());
@@ -215,9 +271,10 @@ mod tests {
         clipboard_command_candidates, derive_runtime_dir_from_dbus_bus, parse_environment_lines,
         render_service, render_tray_service, should_detach_stdin_command,
     };
+    use crate::config::FlashTerm;
     use crate::pipeline::{
-        build_asr_body, build_flash_body, extract_asr_text, extract_text, normalize_cleanup_text,
-        polished_output_looks_like_answer,
+        MAX_FLASH_HINTS, build_asr_body, build_flash_body, extract_asr_text, extract_text,
+        normalize_cleanup_text, polished_output_looks_like_answer, select_spelling_hints,
     };
 
     #[test]
@@ -295,12 +352,194 @@ mod tests {
         );
         config.asr_api_url = "https://custom.invalid/asr".into();
         assert_eq!(config.asr_url(), config.asr_api_url);
-        let cleanup = build_flash_body(&config, "Codex 持久化", false);
+        // Flash is decoupled from ASR vocabulary by default when flash_vocabulary is empty.
+        let cleanup_without_flash_vocab = build_flash_body(&config, "Codex 持久化", false);
         assert!(
-            cleanup["messages"][0]["content"]
+            !cleanup_without_flash_vocab["messages"][0]["content"]
                 .as_str()
                 .unwrap()
-                .contains("Codex")
+                .contains("本句可能涉及的专有名词拼写参考")
+        );
+
+        config.flash_vocabulary = vec![FlashTerm {
+            term: "Codex".into(),
+            clues: vec!["口袋X".into()],
+        }];
+        let cleanup = build_flash_body(&config, "用口袋X修改一下", false);
+        let sys_prompt = cleanup["messages"][0]["content"].as_str().unwrap();
+        assert!(sys_prompt.contains("Codex"));
+
+        // Strict retry never appends spelling hints.
+        let retry = build_flash_body(&config, "用口袋X修改一下", true);
+        let retry_prompt = retry["messages"][0]["content"].as_str().unwrap();
+        assert!(!retry_prompt.contains("本句可能涉及的专有名词拼写参考"));
+    }
+
+    #[test]
+    fn select_spelling_hints_matches_evidence_and_blocks_known_hijacks() {
+        let terms = vec![
+            FlashTerm {
+                term: "Qwen".into(),
+                clues: vec!["千问".into()],
+            },
+            FlashTerm {
+                term: "harness".into(),
+                clues: vec!["哈尼斯".into()],
+            },
+            FlashTerm {
+                term: "Node.js".into(),
+                clues: vec!["Node. js".into()],
+            },
+            FlashTerm {
+                term: "TUI".into(),
+                clues: vec!["T U I".into()],
+            },
+            FlashTerm {
+                term: "SkyDive".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "WorkBuddy".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "pLDDT".into(),
+                clues: vec!["PLDT".into()],
+            },
+            FlashTerm {
+                term: "config.toml".into(),
+                clues: vec!["config 点 TOML".into()],
+            },
+            FlashTerm {
+                term: "Codex".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "OAuth".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "OAuth2".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "AlphaFold3".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "Hysteria2".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "LLM-as-a-Judge".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "Tailscale".into(),
+                clues: vec!["Tail skill".into()],
+            },
+            FlashTerm {
+                term: "AI slop".into(),
+                clues: vec!["AS loop".into()],
+            },
+            FlashTerm {
+                term: "SMILES".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "ASR".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "AGENTS.md".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "RFD4".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "ChatGPT".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "PAI".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "GHCR".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "CubeSandbox".into(),
+                clues: vec![],
+            },
+            FlashTerm {
+                term: "ICML".into(),
+                clues: vec!["SML".into()],
+            },
+        ];
+
+        assert_eq!(
+            select_spelling_hints("基于我们现有的千问模型", &terms),
+            vec!["Qwen"]
+        );
+        assert_eq!(
+            select_spelling_hints("大家用的各种哈尼斯", &terms),
+            vec!["harness"]
+        );
+        assert_eq!(
+            select_spelling_hints("为什么一定要用 Node. js 和 T U I", &terms),
+            vec!["Node.js", "TUI"]
+        );
+        assert_eq!(
+            select_spelling_hints("SkyDrive、Workbody 和平均 PLDT", &terms),
+            vec!["pLDDT", "WorkBuddy", "SkyDive"]
+        );
+        assert_eq!(
+            select_spelling_hints("Tail skill 打洞，另外这属于 AS loop", &terms),
+            vec!["Tailscale", "AI slop"]
+        );
+        assert_eq!(
+            select_spelling_hints("这里用 LLM as a Judge 来评估", &terms),
+            vec!["LLM-as-a-Judge"]
+        );
+
+        // Digit-lock, filename-extension lock, exact-match suppression, and clause boundary checks.
+        assert!(select_spelling_hints("解析一下 config.xml 文件", &terms).is_empty());
+        assert!(select_spelling_hints("看一下这段 code 的逻辑", &terms).is_empty());
+        assert!(select_spelling_hints("用 AlphaFold2 跑一下结构", &terms).is_empty());
+        assert!(select_spelling_hints("这个 Hysteria 节点不通", &terms).is_empty());
+        assert_eq!(
+            select_spelling_hints("对齐一下 OAuth2 登录接口", &terms),
+            vec!["OAuth2"]
+        );
+        assert!(select_spelling_hints("Node, js 换行\n分开", &terms).is_empty());
+
+        // Known hijack traps must NOT trigger unrelated terms.
+        assert!(select_spelling_hints("看一下 SMIL 怎么总结出来的", &terms).is_empty());
+        assert!(select_spelling_hints("这是 small 的模型", &terms).is_empty());
+        assert!(select_spelling_hints("我放在 AGI 里了", &terms).is_empty());
+        assert!(select_spelling_hints("这就是 RAF2 的问题了", &terms).is_empty());
+        assert!(select_spelling_hints("让 GPT 帮我检查一下", &terms).is_empty());
+        assert!(select_spelling_hints("从 PI 里面找", &terms).is_empty());
+        assert!(select_spelling_hints("有没有 G H D I N D", &terms).is_empty());
+        assert!(select_spelling_hints("C C sandbox 配上了", &terms).is_empty());
+
+        // Capped at MAX_FLASH_HINTS.
+        let many: Vec<FlashTerm> = (0..25)
+            .map(|i| FlashTerm {
+                term: format!("Term{i}"),
+                clues: vec![],
+            })
+            .collect();
+        let raw_many = (0..25)
+            .map(|i| format!("Term{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            select_spelling_hints(&raw_many, &many).len(),
+            MAX_FLASH_HINTS
         );
     }
 

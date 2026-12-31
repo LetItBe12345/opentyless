@@ -26,6 +26,20 @@ pub(crate) enum Commands {
         #[arg(long)]
         raw_only: bool,
     },
+    /// Polish raw transcript text without recording, copying to clipboard, or changing daemon state.
+    PolishText {
+        /// Raw transcript text to polish (reads stdin if omitted alongside --file).
+        text: Option<String>,
+        /// Read raw transcript text from a file.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Disable Flash spelling hints for this run.
+        #[arg(long, conflicts_with = "flash_vocab_file")]
+        no_flash_vocab: bool,
+        /// Override FLASH_VOCABULARY_FILE for this run.
+        #[arg(long, conflicts_with = "no_flash_vocab")]
+        flash_vocab_file: Option<PathBuf>,
+    },
     Doctor,
     /// Validate ASR and cleanup credentials without recording or making network requests.
     CheckConfig,

@@ -24,6 +24,7 @@ struct Harness {
 enum MockBehavior {
     Success,
     ServerError,
+    FlashError,
     SlowSuccess,
     LongRecording,
 }
@@ -39,7 +40,7 @@ fn debug_exe() -> PathBuf {
 fn handle_connection(mut stream: TcpStream, behavior: MockBehavior, request_index: usize) {
     match behavior {
         MockBehavior::SlowSuccess => thread::sleep(Duration::from_millis(800)),
-        MockBehavior::ServerError => {}
+        MockBehavior::ServerError | MockBehavior::FlashError => {}
         MockBehavior::Success | MockBehavior::LongRecording => {}
     }
 
@@ -74,6 +75,17 @@ fn handle_connection(mut stream: TcpStream, behavior: MockBehavior, request_inde
 
     if matches!(behavior, MockBehavior::ServerError) {
         let response_body = r#"{"error":{"message":"mock asr failed"}}"#;
+        let response = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_body.len(),
+            response_body
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        return;
+    }
+
+    if matches!(behavior, MockBehavior::FlashError) && request_index >= 1 {
+        let response_body = r#"{"error":{"message":"mock flash failed"}}"#;
         let response = format!(
             "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             response_body.len(),
@@ -946,5 +958,139 @@ fn ten_minute_recording_sends_two_asr_requests_then_polishes_the_combined_text()
     assert_eq!(response["raw"], "第一段原文\n第二段原文");
     assert_eq!(response["polished"], "第一段原文。第二段原文。");
     assert!(!harness.state_dir.join("status.json").exists());
+    server.join().unwrap();
+}
+
+#[test]
+fn polish_text_replays_raw_without_asr_credentials_or_side_effects() {
+    let harness = Harness::new();
+    let isolated_config = harness.run_dir.join("xdg-config");
+    fs::create_dir_all(&isolated_config).unwrap();
+    let flash_vocab = harness.run_dir.join("flash_vocab.json");
+    fs::write(&flash_vocab, r#"{"Qwen":["千问"],"Codex":[]}"#).unwrap();
+
+    let (addr, server) = spawn_mock_server(MockBehavior::Success, 2);
+    let output = harness
+        .base_command(&[
+            "polish-text",
+            "测试语音原文 千问",
+            "--flash-vocab-file",
+            flash_vocab.to_str().unwrap(),
+        ])
+        .current_dir(&harness.run_dir)
+        .env("XDG_CONFIG_HOME", &isolated_config)
+        .env("ASR_VOCABULARY_FILE", "/var/empty/missing-asr.json")
+        .env("FLASH_VOCABULARY_FILE", "/var/empty/missing-flash.json")
+        .env("FLASH_API_URL", format!("http://{addr}/chat/completions"))
+        .env("FLASH_API_KEY", "test")
+        .env_remove("ASR_API_KEY")
+        .env_remove("DASHSCOPE_API_KEY")
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["raw"], "测试语音原文 千问");
+    assert_eq!(response["polished"], "测试语音整理后");
+    assert_eq!(response["hints"], serde_json::json!(["Qwen"]));
+    assert_eq!(response["strict_retry"], false);
+    assert_eq!(response["fell_back_to_raw"], false);
+    assert!(!harness.state_dir.join("status.json").exists());
+
+    // --no-flash-vocab also bypasses broken default ASR/Flash vocabulary env files.
+    let disabled = harness
+        .base_command(&["polish-text", "测试语音原文 千问", "--no-flash-vocab"])
+        .current_dir(&harness.run_dir)
+        .env("XDG_CONFIG_HOME", &isolated_config)
+        .env("ASR_VOCABULARY_FILE", "/var/empty/missing-asr.json")
+        .env("FLASH_VOCABULARY_FILE", "/var/empty/missing-flash.json")
+        .env("FLASH_API_URL", format!("http://{addr}/chat/completions"))
+        .env("FLASH_API_KEY", "test")
+        .env_remove("ASR_API_KEY")
+        .env_remove("DASHSCOPE_API_KEY")
+        .output()
+        .unwrap();
+    assert_success(&disabled);
+    let disabled_resp: serde_json::Value = serde_json::from_slice(&disabled.stdout).unwrap();
+    assert_eq!(disabled_resp["hints"], serde_json::json!([]));
+    server.join().unwrap();
+}
+
+#[test]
+fn http_no_proxy_bypasses_broken_proxy_env() {
+    let harness = Harness::new();
+    let isolated_config = harness.run_dir.join("xdg-config");
+    fs::create_dir_all(&isolated_config).unwrap();
+    let (addr, server) = spawn_mock_server(MockBehavior::Success, 1);
+
+    let output = harness
+        .base_command(&["polish-text", "测试语音原文", "--no-flash-vocab"])
+        .current_dir(&harness.run_dir)
+        .env("XDG_CONFIG_HOME", &isolated_config)
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("http_proxy", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .env("ALL_PROXY", "socks5://127.0.0.1:1")
+        .env("all_proxy", "socks5://127.0.0.1:1")
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .env("HTTP_NO_PROXY", "true")
+        .env("FLASH_API_URL", format!("http://{addr}/chat/completions"))
+        .env("FLASH_API_KEY", "test")
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["polished"], "测试语音整理后");
+    server.join().unwrap();
+}
+
+#[test]
+fn flash_failure_falls_back_to_raw_and_logs_stage_timings() {
+    let harness = Harness::new();
+    harness.looping_recorder();
+    let (addr, server) = spawn_mock_server(MockBehavior::FlashError, 2);
+    let stdout_path = harness.run_dir.join("daemon.out");
+    let stderr_path = harness.run_dir.join("daemon.err");
+    let mut daemon = harness
+        .base_command(&["daemon"])
+        .env("ASR_API_URL", format!("http://{addr}/chat/completions"))
+        .env("FLASH_API_URL", format!("http://{addr}/chat/completions"))
+        .env("ASR_API_KEY", "test")
+        .env("FLASH_API_KEY", "test")
+        .stdout(Stdio::from(fs::File::create(&stdout_path).unwrap()))
+        .stderr(Stdio::from(fs::File::create(&stderr_path).unwrap()))
+        .spawn()
+        .unwrap();
+    wait_for(&harness.socket_path);
+
+    assert_success(&harness.run(&["start-record"]));
+    wait_for_state_audio(&harness.status_path());
+    assert_success(&harness.run_with_keys(&["stop-record"]));
+
+    let status_raw = wait_for_event(&harness.status_path(), "pipeline_completed");
+    let status: serde_json::Value = serde_json::from_str(&status_raw).unwrap();
+    assert_eq!(status["last_raw_text"], "测试语音原文");
+    assert_eq!(status["last_polished_text"], "测试语音原文");
+    assert!(
+        status["error"].is_null(),
+        "Flash fallback must not set clipboard error state: {status_raw}"
+    );
+
+    let stdout = fs::read_to_string(&stdout_path).unwrap();
+    assert!(stdout.contains("asr_ms="), "{stdout}");
+    assert!(stdout.contains("flash_ms="), "{stdout}");
+    assert!(stdout.contains("total_ms="), "{stdout}");
+    assert!(stdout.contains("fell_back_to_raw=true"), "{stdout}");
+    assert!(stdout.contains("flash_fallback=true"), "{stdout}");
+
+    let stderr = fs::read_to_string(&stderr_path).unwrap();
+    assert!(
+        stderr.contains("flash failed, fell back to raw") && stderr.contains("mock flash failed"),
+        "{stderr}"
+    );
+
+    daemon.kill().ok();
+    daemon.wait().ok();
     server.join().unwrap();
 }

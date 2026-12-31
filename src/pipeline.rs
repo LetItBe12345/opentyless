@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
@@ -10,8 +11,36 @@ use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
 use crate::audio_chunks::for_each_chunk;
-use crate::config::{Config, merge_json_object};
+use crate::config::{Config, FlashTerm, merge_json_object};
 
+pub const MAX_FLASH_HINTS: usize = 12;
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+const ASR_REQUEST_TIMEOUT_SECS: u64 = 120;
+const TRANSIENT_RETRY_DELAY_MS: u64 = 150;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolishOutcome {
+    pub text: String,
+    pub hints: Vec<String>,
+    pub strict_retry: bool,
+    pub fell_back_to_raw: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PipelineRunResult {
+    pub raw_text: String,
+    pub polished_text: String,
+    pub output_path: PathBuf,
+    pub asr_ms: u128,
+    pub flash_ms: u128,
+    pub total_ms: u128,
+    pub hints_count: usize,
+    pub strict_retry: bool,
+    pub fell_back_to_raw: bool,
+    pub flash_error: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct QwenClient {
     client: Client,
     pub config: Config,
@@ -19,10 +48,16 @@ pub struct QwenClient {
 
 impl QwenClient {
     pub fn new(config: Config) -> Result<Self> {
+        let mut builder = Client::builder()
+            .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(ASR_REQUEST_TIMEOUT_SECS))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Some(Duration::from_secs(30)));
+        if config.http_no_proxy {
+            builder = builder.no_proxy();
+        }
         Ok(Self {
-            client: Client::builder()
-                .timeout(Duration::from_secs(120))
-                .build()?,
+            client: builder.build()?,
             config,
         })
     }
@@ -38,6 +73,7 @@ impl QwenClient {
                     &self.config.asr_url(),
                     &self.config.asr_api_key,
                     &body,
+                    Duration::from_secs(ASR_REQUEST_TIMEOUT_SECS),
                 )
                 .map_err(|err| anyhow!("第 {} 次 ASR 请求失败: {err}", texts.len() + 1))?;
             texts.push(
@@ -50,24 +86,49 @@ impl QwenClient {
     }
 
     pub fn polish_text(&self, raw_text: &str) -> Result<String> {
+        Ok(self.polish_text_with_meta(raw_text)?.text)
+    }
+
+    pub fn polish_text_with_meta(&self, raw_text: &str) -> Result<PolishOutcome> {
         if !has_substantive_content(raw_text) {
-            return Ok(raw_text.trim().to_string());
+            return Ok(PolishOutcome {
+                text: raw_text.trim().to_string(),
+                hints: Vec::new(),
+                strict_retry: false,
+                fell_back_to_raw: false,
+            });
         }
 
-        let mut body = build_flash_body(&self.config, raw_text, false);
+        let hints = select_spelling_hints(raw_text, &self.config.flash_vocabulary);
+        let mut body = build_flash_body_with_hints(&self.config, raw_text, false, &hints);
         merge_json_object(&mut body, &self.config.flash_extra_body)?;
         let polished_text = self.request_flash_text(&body)?;
         if !polished_output_looks_like_answer(raw_text, &polished_text) {
-            return Ok(polished_text);
+            return Ok(PolishOutcome {
+                text: polished_text,
+                hints,
+                strict_retry: false,
+                fell_back_to_raw: false,
+            });
         }
 
-        let mut retry_body = build_flash_body(&self.config, raw_text, true);
+        let mut retry_body = build_flash_body_with_hints(&self.config, raw_text, true, &[]);
         merge_json_object(&mut retry_body, &self.config.flash_extra_body)?;
         let retry_text = self.request_flash_text(&retry_body)?;
         if polished_output_looks_like_answer(raw_text, &retry_text) {
-            Ok(raw_text.trim().to_string())
+            Ok(PolishOutcome {
+                text: raw_text.trim().to_string(),
+                hints: Vec::new(),
+                strict_retry: true,
+                fell_back_to_raw: true,
+            })
         } else {
-            Ok(retry_text)
+            Ok(PolishOutcome {
+                text: retry_text,
+                hints: Vec::new(),
+                strict_retry: true,
+                fell_back_to_raw: false,
+            })
         }
     }
 
@@ -77,19 +138,41 @@ impl QwenClient {
             &self.config.flash_url(),
             &self.config.flash_api_key,
             body,
+            Duration::from_secs(self.config.flash_timeout_secs),
         )?;
         extract_text(&payload)
             .map(|text| normalize_cleanup_text(&text))
             .ok_or_else(|| anyhow!("Flash 返回中未找到文本: {payload}"))
     }
 
-    fn post_json(&self, stage: &str, url: &str, api_key: &str, body: &Value) -> Result<Value> {
-        let response = self
+    fn post_json(
+        &self,
+        stage: &str,
+        url: &str,
+        api_key: &str,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let response = match self
             .client
             .post(url)
+            .timeout(timeout)
             .bearer_auth(api_key)
             .json(body)
-            .send()?;
+            .send()
+        {
+            Ok(resp) => resp,
+            Err(err) if (err.is_connect() || err.is_request()) && !err.is_timeout() => {
+                thread::sleep(Duration::from_millis(TRANSIENT_RETRY_DELAY_MS));
+                self.client
+                    .post(url)
+                    .timeout(timeout)
+                    .bearer_auth(api_key)
+                    .json(body)
+                    .send()?
+            }
+            Err(err) => return Err(err.into()),
+        };
         let status = response.status();
         let raw_body = response.text()?;
         if !status.is_success() {
@@ -101,6 +184,7 @@ impl QwenClient {
     }
 }
 
+#[derive(Clone)]
 pub struct Pipeline {
     pub client: QwenClient,
     output_dir: PathBuf,
@@ -116,9 +200,41 @@ impl Pipeline {
     }
 
     pub fn run(&self, audio_path: &Path) -> Result<(String, String, PathBuf)> {
+        let outcome = self.run_with_meta(audio_path)?;
+        Ok((outcome.raw_text, outcome.polished_text, outcome.output_path))
+    }
+
+    pub fn run_with_meta(&self, audio_path: &Path) -> Result<PipelineRunResult> {
+        let total_start = Instant::now();
         fs::create_dir_all(&self.output_dir)?;
+
+        let asr_start = Instant::now();
         let raw_text = self.client.speech_to_text(audio_path)?;
-        let polished_text = self.client.polish_text(&raw_text)?;
+        let asr_ms = asr_start.elapsed().as_millis();
+
+        let flash_start = Instant::now();
+        let (polished_text, hints_count, strict_retry, fell_back_to_raw, flash_error) =
+            match self.client.polish_text_with_meta(&raw_text) {
+                Ok(outcome) => (
+                    outcome.text,
+                    outcome.hints.len(),
+                    outcome.strict_retry,
+                    outcome.fell_back_to_raw,
+                    None,
+                ),
+                Err(err) => {
+                    let sanitized = self.client.config.redact_secrets(&err.to_string());
+                    (
+                        raw_text.trim().to_string(),
+                        0,
+                        false,
+                        true,
+                        Some(sanitized),
+                    )
+                }
+            };
+        let flash_ms = flash_start.elapsed().as_millis();
+
         let output_path = unique_output_md_path(&self.output_dir);
         fs::write(
             &output_path,
@@ -127,7 +243,20 @@ impl Pipeline {
                 raw_text, polished_text
             ),
         )?;
-        Ok((raw_text, polished_text, output_path))
+        let total_ms = total_start.elapsed().as_millis();
+
+        Ok(PipelineRunResult {
+            raw_text,
+            polished_text,
+            output_path,
+            asr_ms,
+            flash_ms,
+            total_ms,
+            hints_count,
+            strict_retry,
+            fell_back_to_raw,
+            flash_error,
+        })
     }
 }
 
@@ -255,7 +384,22 @@ fn build_compatible_asr_context(config: &Config) -> String {
     parts.join("\n")
 }
 
+#[cfg(test)]
 pub fn build_flash_body(config: &Config, raw_text: &str, strict_retry: bool) -> Value {
+    let hints = if strict_retry {
+        Vec::new()
+    } else {
+        select_spelling_hints(raw_text, &config.flash_vocabulary)
+    };
+    build_flash_body_with_hints(config, raw_text, strict_retry, &hints)
+}
+
+pub fn build_flash_body_with_hints(
+    config: &Config,
+    raw_text: &str,
+    strict_retry: bool,
+    hints: &[String],
+) -> Value {
     let mut system_prompt = if strict_retry {
         format!(
             "{}\n严重警告（重试修正）：上一次输出疑似在回答原文中的问题或编造了原文不存在的信息。你绝对不能回答问题、给建议、做解释或补充任何外部知识！只允许清理口水词、合并说话人自我纠正、断句分段或对原有要点做列表排版，且必须严格只返回 {{\"text\":\"...\"}} JSON。",
@@ -264,11 +408,9 @@ pub fn build_flash_body(config: &Config, raw_text: &str, strict_retry: bool) -> 
     } else {
         config.flash_prompt.clone()
     };
-    if let Some(terms) = config.asr_vocabulary.as_object().filter(|t| !t.is_empty()) {
-        let mut sorted_terms: Vec<&str> = terms.keys().map(String::as_str).collect();
-        sorted_terms.sort_unstable();
-        system_prompt.push_str("\n\n专有名词拼写参考表（仅当口述出现同音/近音词或拼写变体且语义吻合时用于修正大小写与拼写，切勿凭空添加未提及的词汇，切勿强行翻译或删除未知术语）：\n");
-        system_prompt.push_str(&sorted_terms.join(", "));
+    if !strict_retry && !hints.is_empty() {
+        system_prompt.push_str("\n\n本句可能涉及的专有名词拼写参考（仅当原文存在清晰拼写/近音线索且语义吻合时用于规范大小写与拼写，严禁凭空添加、扩写或跨词替换；不确定时保留原文）：\n");
+        system_prompt.push_str(&hints.join(", "));
     }
     let escaped_transcript = raw_text.replace("</raw_transcript>", "<\\/raw_transcript>");
     let mut body = json!({
@@ -450,4 +592,250 @@ fn extract_ascii_words(text: &str) -> HashSet<String> {
         .filter(|w| w.len() >= 3)
         .map(|w| w.to_ascii_lowercase())
         .collect()
+}
+
+/// Select up to `MAX_FLASH_HINTS` spelling reference terms that have clear
+/// orthographic or explicit clue evidence in `raw_text`, avoiding cross-domain
+/// hijacks caused by injecting an entire unweighted ASR dictionary into Flash.
+pub fn select_spelling_hints(raw_text: &str, terms: &[FlashTerm]) -> Vec<String> {
+    if terms.is_empty() || raw_text.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let raw_lower = raw_text.to_lowercase();
+    let raw_compact: String = raw_lower.chars().filter(|c| !c.is_whitespace()).collect();
+    let (exact_candidates, fuzzy_candidates) = extract_ascii_candidates(raw_text);
+
+    // Record normalized ASCII tokens that already have an exact match to a term in `terms`
+    // so a competing term cannot fuzzy-match the same span (e.g. OAuth2 suppressing OAuth).
+    let exact_matched_norms: HashSet<String> = terms
+        .iter()
+        .filter(|entry| entry.term.is_ascii())
+        .map(|entry| normalize_ascii_key(&entry.term))
+        .filter(|norm| !norm.is_empty() && exact_candidates.contains(norm))
+        .collect();
+
+    let mut scored: Vec<(u8, usize, &str)> = Vec::new();
+    for entry in terms {
+        let term = entry.term.as_str();
+        let mut priority = 0u8;
+
+        if entry
+            .clues
+            .iter()
+            .any(|clue| clue_matches(&raw_compact, &exact_candidates, clue))
+        {
+            priority = 3;
+        } else if term.is_ascii() {
+            let term_norm = normalize_ascii_key(term);
+            if !term_norm.is_empty() {
+                if exact_candidates.contains(&term_norm) {
+                    priority = if raw_text.contains(term) { 1 } else { 2 };
+                } else if !term.contains('.')
+                    && term_norm.len() >= 7
+                    && fuzzy_candidates.iter().any(|cand| {
+                        !exact_matched_norms.contains(cand)
+                            && is_tight_ascii_fuzzy_match(&term_norm, cand)
+                    })
+                {
+                    priority = 2;
+                }
+            }
+        } else {
+            let term_compact: String = term
+                .to_lowercase()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if !term_compact.is_empty() && raw_compact.contains(&term_compact) {
+                priority = if raw_text.contains(term) { 1 } else { 2 };
+            }
+        }
+
+        if priority > 0 {
+            scored.push((priority, term.chars().count(), term));
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(b.2)));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (_, _, term) in scored {
+        if seen.insert(term) {
+            out.push(term.to_string());
+            if out.len() >= MAX_FLASH_HINTS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn normalize_ascii_key(text: &str) -> String {
+    text.bytes()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect()
+}
+
+fn is_join_separator(sep: &str) -> bool {
+    let mut count = 0usize;
+    for ch in sep.chars() {
+        count += 1;
+        if count > 3 {
+            return false;
+        }
+        if matches!(ch, '\n' | '\r' | ',') {
+            return false;
+        }
+        if !(ch == ' ' || ch == '\t' || matches!(ch, '.' | '-' | '_' | '/' | '+' | '、')) {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_ascii_candidates(raw_text: &str) -> (HashSet<String>, Vec<String>) {
+    let bytes = raw_text.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            spans.push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut exact = HashSet::new();
+    let mut fuzzy_set = HashSet::new();
+
+    // Group contiguous ASCII spans separated only by short join separators.
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    for idx in 0..spans.len() {
+        let (s, e) = spans[idx];
+        let token = raw_text[s..e].to_ascii_lowercase();
+        let attach_prev = idx > 0 && is_join_separator(&raw_text[spans[idx - 1].1..s]);
+        if attach_prev {
+            if let Some(last) = groups.last_mut() {
+                last.push(token);
+            }
+        } else {
+            groups.push(vec![token]);
+        }
+    }
+
+    for group in groups {
+        for idx in 0..group.len() {
+            let w1 = &group[idx];
+            exact.insert(w1.clone());
+            if w1.len() >= 5 {
+                fuzzy_set.insert(w1.clone());
+            }
+            if idx + 1 < group.len() {
+                let w2 = format!("{}{}", w1, group[idx + 1]);
+                exact.insert(w2.clone());
+                if w2.len() >= 5 {
+                    fuzzy_set.insert(w2);
+                }
+            }
+            if idx + 2 < group.len() {
+                let w3 = format!("{}{}{}", w1, group[idx + 1], group[idx + 2]);
+                exact.insert(w3);
+            }
+            if idx + 3 < group.len() {
+                let w4 = format!(
+                    "{}{}{}{}",
+                    w1,
+                    group[idx + 1],
+                    group[idx + 2],
+                    group[idx + 3]
+                );
+                exact.insert(w4);
+            }
+        }
+
+        // Collapse spaced single-character runs such as "T U I" or "B I O M N I".
+        let mut run_start = 0;
+        while run_start < group.len() {
+            if group[run_start].len() == 1 {
+                let mut run_end = run_start;
+                while run_end < group.len() && group[run_end].len() == 1 {
+                    run_end += 1;
+                }
+                let run_len = run_end - run_start;
+                if (2..=8).contains(&run_len) {
+                    let collapsed: String = group[run_start..run_end]
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    exact.insert(collapsed.clone());
+                    if collapsed.len() >= 4 {
+                        fuzzy_set.insert(collapsed);
+                    }
+                }
+                run_start = run_end;
+            } else {
+                run_start += 1;
+            }
+        }
+    }
+
+    let mut fuzzy: Vec<String> = fuzzy_set.into_iter().collect();
+    fuzzy.sort_unstable();
+    (exact, fuzzy)
+}
+
+fn clue_matches(raw_compact: &str, exact_candidates: &HashSet<String>, clue: &str) -> bool {
+    if clue.is_ascii() {
+        let norm = normalize_ascii_key(clue);
+        !norm.is_empty() && exact_candidates.contains(&norm)
+    } else {
+        let clue_compact: String = clue
+            .to_lowercase()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        !clue_compact.is_empty() && raw_compact.contains(&clue_compact)
+    }
+}
+
+fn ascii_digit_signature(s: &str) -> Vec<u8> {
+    s.bytes().filter(|b| b.is_ascii_digit()).collect()
+}
+
+fn is_tight_ascii_fuzzy_match(term_norm: &str, cand_norm: &str) -> bool {
+    if term_norm.len() < 7 || cand_norm.len() < 5 {
+        return false;
+    }
+    if ascii_digit_signature(term_norm) != ascii_digit_signature(cand_norm) {
+        return false;
+    }
+    let len_diff = term_norm.len().abs_diff(cand_norm.len());
+    if len_diff > 2 {
+        return false;
+    }
+    let dist = levenshtein_ascii(term_norm.as_bytes(), cand_norm.as_bytes());
+    dist == 1
+        || (term_norm.len() >= 8
+            && dist == 2
+            && term_norm.as_bytes()[0] == cand_norm.as_bytes()[0])
+}
+
+fn levenshtein_ascii(a: &[u8], b: &[u8]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
 }
